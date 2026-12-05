@@ -1,4 +1,4 @@
-# Integration handoff — 14 November 2026
+# Integration handoff, updated 5 December 2026
 
 ## What was combined
 
@@ -13,7 +13,7 @@ Work is on `integration/scheduler-router-inference`. Existing local branches wer
 
 Merge conflicts in CMake, README, and `.gitignore` were resolved. CMake now preserves the dependency-free scheduler build, adds the worker core and tests, and exposes optional router and llama.cpp targets. The router uses `InferenceWorker` in both mock and llama modes. Worker failures with mismatched IDs are mapped back to the original request ID so clients receive a terminal error.
 
-The runtime is one router/coordinator process with one embedded worker and one model context. TCP clients can run concurrently; worker batches execute sequentially. Distributed worker processes, multiple GPUs, true GPU batching, and a service-level benchmark remain future work. The existing `sutra_benchmark` calls the worker directly.
+The runtime supports a router/coordinator with independently registered remote worker processes. Distributed mock-worker concurrency and failover are covered by the automated integration test. Real workers can be restricted to separate Slurm-assigned GPUs through `--gpu-device`. Worker batches are still processed sequentially inside each `LlamaEngine`; true multi-sequence GPU batching remains future work. The existing `sutra_benchmark` calls one worker directly.
 
 Verified locally on Windows/MinGW in Release:
 
@@ -134,6 +134,37 @@ Mock responses are synthetic and cannot establish inference performance. Press C
    ```
 
    This measures the inference worker, excluding TCP and scheduler time. Do not present it as a distributed-service benchmark. Router `latency_ms` measures scheduler admission through batch completion; network/client time is excluded. Router TTFT is the engine-reported value, not a streamed client measurement. Batches return together after sequential worker processing.
+
+## Multi-GPU PACE run
+
+Request an allocation containing at least two GPUs. After loading CUDA and building the project, start the coordinator without an embedded model:
+
+```bash
+./build-sutra/sutra_router \
+  --backend distributed \
+  --port 8080 \
+  --worker-port 9090
+```
+
+In a second terminal on the same compute node, preserve the allocation's `CUDA_VISIBLE_DEVICES` value and start one remote worker per GPU:
+
+```bash
+bash scripts/launch_multi_gpu_workers.sh \
+  --model models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+  --workers 2 \
+  --host 127.0.0.1 \
+  --port 9090
+```
+
+The worker option `--gpu-device N` selects index `N` from the GPUs already assigned through `CUDA_VISIBLE_DEVICES`. It then restricts that worker process to the selected device before llama.cpp initializes. Do not clear or replace Slurm's original assignment before launching the workers.
+
+While concurrent client requests are running, verify placement:
+
+```bash
+watch -n 0.5 nvidia-smi
+```
+
+The coordinator log must show two different registered worker IDs and dispatch requests to both. `nvidia-smi` must show a separate `sutra_remote_worker` process on each selected GPU. Preserve the coordinator log, worker logs, client results, and GPU samples for the final report.
 
 ## Git publishing and review
 

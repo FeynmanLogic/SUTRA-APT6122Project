@@ -9,15 +9,77 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 using namespace std::chrono_literals;
 using namespace sutra;
+
+namespace {
+
+std::vector<std::string> splitVisibleDevices(
+    const std::string& value
+) {
+    std::vector<std::string> devices;
+    std::stringstream stream(value);
+    std::string device;
+
+    while (std::getline(stream, device, ',')) {
+        const auto first = device.find_first_not_of(" \t");
+        const auto last = device.find_last_not_of(" \t");
+
+        if (first == std::string::npos)
+            continue;
+
+        devices.push_back(
+            device.substr(first, last - first + 1)
+        );
+    }
+
+    return devices;
+}
+
+std::string selectGpuDevice(int gpu_device) {
+    if (gpu_device < 0)
+        return "automatic";
+
+    const char* current =
+        std::getenv("CUDA_VISIBLE_DEVICES");
+
+    std::string selected = std::to_string(gpu_device);
+
+    if (current != nullptr && current[0] != '\0') {
+        const auto assigned = splitVisibleDevices(current);
+
+        if (gpu_device >= static_cast<int>(assigned.size())) {
+            throw std::runtime_error(
+                "--gpu-device is outside the GPUs assigned "
+                "through CUDA_VISIBLE_DEVICES"
+            );
+        }
+
+        selected = assigned[static_cast<std::size_t>(gpu_device)];
+    }
+
+#ifdef _WIN32
+    if (_putenv_s("CUDA_VISIBLE_DEVICES", selected.c_str()) != 0)
+        throw std::runtime_error("Failed to select CUDA device");
+#else
+    if (setenv("CUDA_VISIBLE_DEVICES", selected.c_str(), 1) != 0)
+        throw std::runtime_error("Failed to select CUDA device");
+#endif
+
+    return selected;
+}
+
+} // namespace
 
 int main(int argc, char* argv[]) {
     try {
@@ -29,6 +91,7 @@ int main(int argc, char* argv[]) {
         int worker_id = 1;
         int capacity = 1;
         int gpu_layers = 0;
+        int gpu_device = -1;
         int mock_delay_ms = 0;
 
         for (int i = 1; i < argc; ++i) {
@@ -44,6 +107,7 @@ int main(int argc, char* argv[]) {
                     << "  --backend mock|llama\n"
                     << "  --model model.gguf\n"
                     << "  --gpu-layers 99\n"
+                    << "  --gpu-device 0\n"
                     << "  --mock-delay-ms 0\n";
 
                 return 0;
@@ -82,6 +146,8 @@ int main(int argc, char* argv[]) {
                 model = value;
             else if (arg == "--gpu-layers")
                 gpu_layers = number();
+            else if (arg == "--gpu-device")
+                gpu_device = number();
             else if (arg == "--mock-delay-ms")
                 mock_delay_ms = number();
             else
@@ -94,6 +160,7 @@ int main(int argc, char* argv[]) {
             worker_id < 0 ||
             capacity < 1 || capacity > 1024 ||
             gpu_layers < 0 ||
+            gpu_device < -1 ||
             mock_delay_ms < 0) {
             throw std::runtime_error(
                 "Invalid worker configuration"
@@ -114,6 +181,14 @@ int main(int argc, char* argv[]) {
                     "Model path is required"
                 );
 
+            const std::string selected_gpu =
+                selectGpuDevice(gpu_device);
+
+            std::cout
+                << "Worker " << worker_id
+                << " CUDA device=" << selected_gpu
+                << std::endl;
+
             engine = std::make_unique<LlamaEngine>(
                 gpu_layers, 4096
             );
@@ -131,6 +206,12 @@ int main(int argc, char* argv[]) {
         } else {
             throw std::runtime_error(
                 "Unknown inference backend"
+            );
+        }
+
+        if (backend != "llama" && gpu_device != -1) {
+            throw std::runtime_error(
+                "--gpu-device requires --backend llama"
             );
         }
 

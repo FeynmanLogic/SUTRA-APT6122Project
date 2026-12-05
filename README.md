@@ -2,7 +2,7 @@
 
 Sutra is a multithreaded and distributed C++ framework for efficient LLM inference. It integrates [llama.cpp](https://github.com/ggml-org/llama.cpp) for CUDA-accelerated model execution and provides interfaces for request routing, scheduling, batching, worker execution, benchmarking, and GPU monitoring.
 
-Integration status (14 November 2026): the scheduler, current `main` inference/benchmark code, and TCP-router branch are combined on `integration/scheduler-router-inference`. See [INTEGRATION_GUIDE.md](INTEGRATION_GUIDE.md) for local builds, PACE GPU validation, the wire protocol, and Git publishing steps. Earlier milestones remain in [PROJECT_DELIVERY_PLAN.md](PROJECT_DELIVERY_PLAN.md) and [IMPLEMENTATION_GUIDE.md](IMPLEMENTATION_GUIDE.md).
+Integration status (5 December 2026): the TCP interface, scheduler, distributed worker protocol, llama.cpp inference backend, benchmarking, and GPU monitoring are integrated. Multiple independent worker processes can register with the coordinator and execute requests concurrently. Each real worker can now be pinned to one GPU from the devices assigned by Slurm. True multi-sequence inference inside one llama.cpp batch remains separate work.
 
 ## Quick local checks
 
@@ -34,15 +34,14 @@ TCP Router
   |
   v
 Request Queue and Scheduler
-  |
-  v
-Inference Worker
-  |
-  v
-LlamaEngine and llama.cpp
-  |
-  v
-NVIDIA GPU
+  +-------------------+
+  |                   |
+  v                   v
+Worker 1            Worker 2
+LlamaEngine         LlamaEngine
+  |                   |
+  v                   v
+GPU 0               GPU 1
 ```
 
 The response follows the reverse path. The original `request_id` must remain unchanged throughout the complete request lifecycle.
@@ -55,6 +54,9 @@ SUTRA-APT6122Project/
 ├── common/          Shared request and response structures
 ├── inference/       Inference interface and llama.cpp implementation
 ├── monitoring/      GPU utilization, memory, temperature, and power monitoring
+├── router/          Client TCP interface and distributed-worker coordinator
+├── scheduler/       Queueing, batching policy, and worker selection
+├── scripts/         PACE environment and multi-GPU launch helpers
 ├── worker/          Inference worker abstraction
 ├── external/
 │   └── llama.cpp/   llama.cpp Git submodule
@@ -340,6 +342,63 @@ Build the project:
 cmake --build build-sutra -j
 ```
 
+## Distributed Multi-GPU Execution
+
+The coordinator and GPU workers run as separate processes. Start the coordinator first:
+
+```bash
+./build-sutra/sutra_router \
+  --backend distributed \
+  --port 8080 \
+  --worker-port 9090
+```
+
+In another terminal on the same allocated compute node, load the same CUDA module and launch one worker per assigned GPU:
+
+```bash
+bash scripts/launch_multi_gpu_workers.sh \
+  --model models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+  --workers 2 \
+  --host 127.0.0.1 \
+  --port 9090
+```
+
+The launcher starts workers with distinct worker IDs and distinct `--gpu-device` values. `--gpu-device` is an index within the allocation represented by `CUDA_VISIBLE_DEVICES`, not an unrestricted physical GPU number. Each worker narrows its environment to one assigned GPU before llama.cpp initializes.
+
+Workers may also be launched manually:
+
+```bash
+./build-sutra/sutra_remote_worker \
+  --host 127.0.0.1 \
+  --port 9090 \
+  --worker-id 1 \
+  --capacity 1 \
+  --backend llama \
+  --model models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+  --gpu-layers 99 \
+  --gpu-device 0
+
+./build-sutra/sutra_remote_worker \
+  --host 127.0.0.1 \
+  --port 9090 \
+  --worker-id 2 \
+  --capacity 1 \
+  --backend llama \
+  --model models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+  --gpu-layers 99 \
+  --gpu-device 1
+```
+
+Send concurrent client requests through port 8080. The scheduler assigns work to available registered workers. Separate worker processes can execute concurrently because each owns its model, llama.cpp context, and GPU.
+
+To verify placement while requests are running:
+
+```bash
+watch -n 0.5 nvidia-smi
+```
+
+You should see one `sutra_remote_worker` process and one model allocation on each selected GPU.
+
 ## Running Inference
 
 Run the worker or inference executable using the downloaded model:
@@ -481,7 +540,7 @@ Completed:
 - Background GPU monitoring
 - GPU metrics CSV output
 
-Integrated on this branch:
+Distributed integration completed:
 
 - Scheduler admission, queue policies, batch formation, worker accounting, and deadlines
 - TCP -> scheduler -> `InferenceWorker` -> mock/llama engine -> TCP response path
@@ -490,16 +549,19 @@ Integrated on this branch:
 - Joined service/client threads with SIGINT/SIGTERM shutdown on Linux
 - Core, optional inference, worker smoke, benchmark, and router CMake targets
 - Scheduler, worker contract, and automated TCP integration tests
+- Remote worker registration, framed JSON dispatch, results, and heartbeats
+- Concurrent execution across independent worker processes
+- Worker disconnection handling with surviving workers remaining available
+- Explicit per-worker GPU selection through `--gpu-device`
+- Multi-GPU worker launch helper for PACE allocations
 
 Remaining validation and extensions:
 
-- PACE CUDA build and real-model TCP smoke run
-- Linux signal/shutdown checks (Windows tests terminate the child process)
-- Separate remote worker processes, worker registration protocol, and multiple GPUs
+- Run and record the real two-GPU PACE experiment
 - True multi-sequence and continuous GPU batching
 - Service-level benchmark experiments including TCP and scheduler delays
 
-The current router embeds **one worker in its own process**, binds to loopback, and uses the scheduler's default FIFO policy with a maximum batch size of four. The scheduler library supports priority/aging and least-loaded selection, but router CLI policy selection and multiple workers are not exposed yet. A coordinator heartbeat thread keeps the embedded worker registered; it does not prove that a hung model call is healthy.
+In `distributed` mode, the router acts as the coordinator and does not load a model. Remote workers load their own model copies and register over the worker TCP interface. In `mock` or `llama` mode, the router retains the single embedded-worker path for local testing. The default worker currently executes the requests inside a received batch sequentially. That behavior must not be described as true llama.cpp multi-sequence batching.
 
 ## Repository Policy
 
