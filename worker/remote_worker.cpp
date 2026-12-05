@@ -1,3 +1,4 @@
+/* Written by Dhruv Kulkarni, 6122APT, on December 4, 2026 */
 #include "worker/worker.hpp"
 #include "common/worker_protocol.hpp"
 #include "common/worker_transport.hpp"

@@ -1,3 +1,4 @@
+<!-- Written by Dhruv Kulkarni, 6122APT, on December 4, 2026 -->
 # Integration handoff, updated 5 December 2026
 
 ## What was combined

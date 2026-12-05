@@ -1,3 +1,4 @@
+<!-- Written by Dhruv Kulkarni, 6122APT, on December 4, 2026 -->
 ﻿# Sutra
 
 Sutra is a multithreaded and distributed C++ framework for efficient LLM inference. It integrates [llama.cpp](https://github.com/ggml-org/llama.cpp) for CUDA-accelerated model execution and provides interfaces for request routing, scheduling, batching, worker execution, benchmarking, and GPU monitoring.

@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Written by Dhruv Kulkarni, 6122APT, on December 4, 2026
 
 set -euo pipefail
 
