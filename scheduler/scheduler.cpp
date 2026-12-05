@@ -38,7 +38,8 @@ Scheduler::Scheduler(SchedulerConfig config) : config_(config) {
     if (config_.queue_capacity == 0 || config_.outstanding_capacity == 0 ||
         config_.max_batch_size == 0 || config_.max_prompt_bytes == 0 ||
         config_.max_batch_wait.count() < 0 || config_.aging_threshold.count() < 0 ||
-        config_.request_timeout.count() <= 0 || config_.worker_timeout.count() <= 0) {
+        config_.request_timeout.count() <= 0 || config_.worker_timeout.count() <= 0 ||
+        config_.max_dispatch_attempts == 0) {
         throw std::invalid_argument("Scheduler capacities/timeouts must be positive; batch wait and aging may be zero");
     }
 }
@@ -125,15 +126,33 @@ void Scheduler::failureLocked(std::uint64_t request_id, int worker_id,
     completions_.push_back({std::move(response), code});
 }
 
+void Scheduler::requeueLocked(PendingRequest pending) {
+    // Keep the queue ordered by original admission time, so FIFO stays FIFO
+    // and a retried request does not lose its place to newer arrivals.
+    auto position = std::find_if(queue_.begin(), queue_.end(),
+        [&pending](const PendingRequest& item) { return item.enqueued_at > pending.enqueued_at; });
+    queue_.insert(position, std::move(pending));
+    ++retried_;
+}
+
 void Scheduler::retireWorkerLocked(int worker_id, CompletionCode code,
                                    const std::string& reason, TimePoint now) {
-    // Erase every assignment on this connection, without retrying uncertain
-    // execution. Batch IDs remain unique even if this numeric worker ID returns.
+    // Erase every assignment on this connection. A request whose attempt
+    // budget and deadline allow it returns to the queue; inference has no
+    // external side effects, so re-execution elsewhere is safe. Otherwise it
+    // fails. Batch IDs remain unique even if this numeric worker ID returns.
     for (auto batch = batches_.begin(); batch != batches_.end();) {
         if (batch->second.worker_id != worker_id) { ++batch; continue; }
-        for (const auto& item : batch->second.pending) {
-            const auto& assignment = item.second;
+        for (auto& item : batch->second.pending) {
+            auto& assignment = item.second;
             const bool expired = code != CompletionCode::Shutdown && assignment.deadline <= now;
+            const bool retryable = !stopped_ && !expired && code != CompletionCode::Shutdown &&
+                                   assignment.attempts < config_.max_dispatch_attempts;
+            if (retryable) {
+                requeueLocked({std::move(assignment.request), assignment.enqueued_at,
+                               assignment.deadline, assignment.attempts});
+                continue;
+            }
             failureLocked(item.first, worker_id, assignment.enqueued_at,
                           assignment.queue_time_ms,
                           expired ? CompletionCode::RequestTimeout : code,
@@ -179,6 +198,27 @@ void Scheduler::expireLocked(TimePoint now) {
     if (changed) changed_.notify_all();
 }
 
+bool Scheduler::eligibleLocked(const WorkerState& worker) const {
+    return worker.ready &&
+           worker.in_flight_requests < worker.registration.request_capacity &&
+           worker.in_flight_batches < worker.registration.batch_capacity;
+}
+
+std::size_t Scheduler::batchLimitLocked(const WorkerState& worker) const {
+    return std::min({config_.max_batch_size, worker.registration.max_batch_size,
+                     worker.registration.request_capacity - worker.in_flight_requests});
+}
+
+Scheduler::Eligibility Scheduler::eligibilityLocked() const {
+    Eligibility result;
+    for (const auto& entry : workers_) {
+        if (!eligibleLocked(entry.second)) continue;
+        ++result.workers;
+        result.total_limit += batchLimitLocked(entry.second);
+    }
+    return result;
+}
+
 Scheduler::WorkerIterator Scheduler::chooseWorkerLocked() {
     if (workers_.empty()) return workers_.end();
     auto start = last_worker_ ? workers_.upper_bound(*last_worker_) : workers_.begin();
@@ -187,10 +227,7 @@ Scheduler::WorkerIterator Scheduler::chooseWorkerLocked() {
     auto candidate = start;
     do {
         const auto& worker = candidate->second;
-        const bool eligible = worker.ready &&
-            worker.in_flight_requests < worker.registration.request_capacity &&
-            worker.in_flight_batches < worker.registration.batch_capacity;
-        if (eligible) {
+        if (eligibleLocked(worker)) {
             if (config_.worker_policy == WorkerPolicy::RoundRobin) return candidate;
             if (best == workers_.end() ||
                 worker.in_flight_requests < best->second.in_flight_requests) best = candidate;
@@ -219,23 +256,37 @@ std::optional<DispatchBatch> Scheduler::dispatchLocked(TimePoint now) {
     auto chosen = chooseWorkerLocked();
     if (chosen == workers_.end()) return std::nullopt;
     auto& worker = chosen->second;
-    const auto limit = std::min({config_.max_batch_size, worker.registration.max_batch_size,
-                                worker.registration.request_capacity - worker.in_flight_requests});
+    const auto limit = batchLimitLocked(worker);
     const auto oldest = std::min_element(queue_.begin(), queue_.end(),
         [](const PendingRequest& a, const PendingRequest& b) { return a.enqueued_at < b.enqueued_at; });
+    // The collection rule is unchanged: wait until this worker's batch could
+    // be full or the oldest request has waited max_batch_wait.
     if (queue_.size() < limit && now < oldest->enqueued_at + config_.max_batch_wait)
         return std::nullopt;
     if (next_batch_id_ == 0) throw std::overflow_error("Coordinator batch IDs exhausted");
 
+    // Spreading only changes the SIZE of the batch: with several idle workers,
+    // each takes its fair share instead of the first one taking everything
+    // and running it while the others sit idle.
+    std::size_t share = queue_.size();
+    if (config_.spread_batches) {
+        const auto eligible = eligibilityLocked();
+        if (eligible.workers > 1)
+            share = (queue_.size() + eligible.workers - 1) / eligible.workers;
+    }
+
     DispatchBatch dispatch{next_batch_id_++, chosen->first, {}};
-    const auto count = std::min(limit, queue_.size());
+    const auto count = std::min({limit, queue_.size(), share});
     dispatch.requests.reserve(count);
     BatchState state{chosen->first, {}};
     for (std::size_t index = 0; index < count; ++index) {
         auto item = chooseRequestLocked(now);
-        state.pending.emplace(item->request.request_id,
-                              Assignment{item->enqueued_at, item->deadline,
-                                         elapsedMs(item->enqueued_at, now)});
+        const std::size_t attempts = item->attempts + 1;
+        Assignment assignment{item->enqueued_at, item->deadline,
+                              elapsedMs(item->enqueued_at, now), attempts, {}};
+        // Keep a copy only when this request may be dispatched again.
+        if (attempts < config_.max_dispatch_attempts) assignment.request = item->request;
+        state.pending.emplace(item->request.request_id, std::move(assignment));
         dispatch.requests.push_back(std::move(item->request));
         queue_.erase(item);
     }
@@ -388,7 +439,7 @@ SchedulerSnapshot Scheduler::snapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::size_t in_flight = 0;
     for (const auto& batch : batches_) in_flight += batch.second.pending.size();
-    return {queue_.size(), in_flight, completions_.size(), workers_.size(), stopped_};
+    return {queue_.size(), in_flight, completions_.size(), workers_.size(), stopped_, retried_};
 }
 
 }  // namespace sutra

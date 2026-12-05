@@ -42,6 +42,13 @@ struct SchedulerConfig {
     std::chrono::milliseconds worker_timeout{3000};
     QueuePolicy queue_policy{QueuePolicy::Fifo};
     WorkerPolicy worker_policy{WorkerPolicy::RoundRobin};
+    // With several eligible workers, divide the queued requests among them
+    // instead of letting the first worker take a full batch while others idle.
+    bool spread_batches{true};
+    // Total dispatches allowed per request. 1 = never retry. Values > 1 return
+    // requests from a disconnected/timed-out worker to the queue (keeping
+    // their original admission time and deadline) instead of failing them.
+    std::size_t max_dispatch_attempts{1};
 };
 
 struct WorkerRegistration {
@@ -71,6 +78,7 @@ struct SchedulerSnapshot {
     std::size_t buffered_completions{0};
     std::size_t registered_workers{0};
     bool stopped{false};
+    std::size_t retried{0};  // requests returned to the queue after a worker failure
 };
 
 // Owns scheduling state, not threads, sockets, model objects, or callbacks.
@@ -124,11 +132,18 @@ private:
         InferenceRequest request;
         TimePoint enqueued_at;
         TimePoint deadline;
+        std::size_t attempts{0};  // dispatches already made
     };
     struct Assignment {
         TimePoint enqueued_at;
         TimePoint deadline;
         double queue_time_ms;
+        std::size_t attempts;  // including this dispatch
+        InferenceRequest request;  // kept only when a retry is possible
+    };
+    struct Eligibility {
+        std::size_t workers{0};
+        std::size_t total_limit{0};  // sum of per-worker batch limits
     };
     struct BatchState {
         int worker_id;
@@ -152,6 +167,10 @@ private:
                        TimePoint enqueued_at, double queue_ms,
                        CompletionCode code, const std::string& reason, TimePoint now);
     WorkerIterator chooseWorkerLocked();
+    bool eligibleLocked(const WorkerState& worker) const;
+    std::size_t batchLimitLocked(const WorkerState& worker) const;
+    Eligibility eligibilityLocked() const;
+    void requeueLocked(PendingRequest pending);
     std::list<PendingRequest>::iterator chooseRequestLocked(TimePoint now);
     std::optional<DispatchBatch> dispatchLocked(TimePoint now);
     std::optional<TimePoint> nextWakeLocked(TimePoint now);
@@ -168,6 +187,7 @@ private:
     std::deque<Completion> completions_;
     std::optional<int> last_worker_;
     std::uint64_t next_batch_id_{1};
+    std::size_t retried_{0};
     bool stopped_{false};
 };
 

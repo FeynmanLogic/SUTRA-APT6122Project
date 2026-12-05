@@ -4,6 +4,7 @@
 
 #include <nlohmann/json.hpp>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <stdexcept>
 
@@ -77,8 +78,11 @@ inline bool sendFrame(Socket fd, const json& message) {
         static_cast<std::uint32_t>(payload.size())
     );
 
-    return writeExact(fd, &length, sizeof(length)) &&
-           writeExact(fd, payload.data(), payload.size());
+    // One write per frame: header and body in the same TCP segment(s).
+    std::string frame(sizeof(length) + payload.size(), '\0');
+    std::memcpy(frame.data(), &length, sizeof(length));
+    std::memcpy(frame.data() + sizeof(length), payload.data(), payload.size());
+    return writeExact(fd, frame.data(), frame.size());
 }
 
 inline bool readFrame(Socket fd, json& message) {

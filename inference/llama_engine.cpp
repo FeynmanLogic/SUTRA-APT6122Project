@@ -3,19 +3,31 @@ Written by Dhruv Kulkarni, 6122APT, last modified on Nov 10
 */
 #include "llama_engine.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <exception>
+#include <map>
+#include <optional>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace sutra {
 
 LlamaEngine::LlamaEngine(
     int gpu_layers,
-    std::uint32_t context_size
+    std::uint32_t context_size,
+    std::uint32_t max_parallel
 )
     : gpu_layers_(gpu_layers),
-      context_size_(context_size) {}
+      context_size_(context_size),
+      max_parallel_(max_parallel) {
+    if (max_parallel_ == 0 || max_parallel_ > 256) {
+        throw std::invalid_argument(
+            "max_parallel must be between 1 and 256."
+        );
+    }
+}
 
 LlamaEngine::~LlamaEngine() {
     releaseResources();
@@ -70,8 +82,16 @@ bool LlamaEngine::loadModel(
     llama_context_params context_parameters =
         llama_context_default_params();
 
-    context_parameters.n_ctx = context_size_;
+    /*
+     * Each sequence gets its own context_size_ cells (kv_unified = false),
+     * so one long request can never evict another sequence's KV state.
+     * n_batch bounds the tokens of ONE llama_process call: one full prompt
+     * always fits, and prompts longer than the remaining budget are chunked.
+     */
+    context_parameters.n_ctx = context_size_ * max_parallel_;
     context_parameters.n_batch = context_size_;
+    context_parameters.n_seq_max = max_parallel_;
+    context_parameters.kv_unified = false;
     context_parameters.no_perf = false;
 
     context_ = llama_init_from_model(
@@ -607,6 +627,309 @@ InferenceResponse LlamaEngine::generatesingle(
     }
 
     return response;
+}
+
+/*
+ * Multi-sequence batching.
+ *
+ * Every active request owns one slot = one llama.cpp sequence ID. Each loop
+ * iteration builds ONE llama_process call that contains either
+ *   - prompt tokens of newly admitted sequences (chunked to the n_batch
+ *     budget), when any sequence still needs its prompt evaluated, or
+ *   - the pending token of every generating sequence (1 token each).
+ * After the call, every sequence whose output was requested samples its next
+ * token from its own logits row. A finished sequence removes its KV cells and
+ * frees its slot, so a waiting request can join at the next step.
+ */
+
+namespace {
+using Clock = std::chrono::steady_clock;
+
+double millisecondsBetween(Clock::time_point from, Clock::time_point to) {
+    return std::chrono::duration<double, std::milli>(to - from).count();
+}
+}  // namespace
+
+struct LlamaEngine::Slot {
+    bool active{false};
+    InferenceRequest request;
+    InferenceResponse response;
+    llama_sampler* sampler{nullptr};
+    std::vector<llama_token> prompt;
+    std::size_t prompt_done{0};   // prompt tokens already in the KV cache
+    llama_pos n_past{0};          // next position of this sequence
+    bool has_pending{false};      // sampled token not yet evaluated
+    llama_token pending{0};
+    Clock::time_point started;
+    bool first_token_recorded{false};
+};
+
+ResponseBatch LlamaEngine::generatefullBatch(
+    const RequestBatch& requests
+) {
+    if (max_parallel_ == 1) {
+        return InferenceEngine::generatefullBatch(requests);
+    }
+
+    std::map<std::uint64_t, InferenceResponse> finished;
+    generateStreaming(requests, [&](InferenceResponse response) {
+        finished[response.request_id] = std::move(response);
+    });
+
+    ResponseBatch responses;
+    responses.reserve(requests.size());
+    for (const auto& request : requests) {
+        auto found = finished.find(request.request_id);
+        if (found != finished.end()) {
+            responses.push_back(std::move(found->second));
+        } else {
+            InferenceResponse missing;
+            missing.request_id = request.request_id;
+            missing.error_message = "Batched engine produced no response.";
+            responses.push_back(std::move(missing));
+        }
+    }
+    return responses;
+}
+
+void LlamaEngine::generateContinuous(
+    const RequestSource& next,
+    const ResponseCallback& done
+) {
+    if (max_parallel_ == 1) {
+        // The unmodified sequential path remains the baseline.
+        InferenceEngine::generateContinuous(next, done);
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(inference_mutex_);
+    runBatched(next, done);
+}
+
+void LlamaEngine::runBatched(
+    const RequestSource& next,
+    const ResponseCallback& done
+) {
+    if (model_ == nullptr || context_ == nullptr || vocabulary_ == nullptr) {
+        InferenceRequest request;
+        while (next(request, true)) {
+            InferenceResponse failed;
+            failed.request_id = request.request_id;
+            failed.error_message = "The model has not been loaded.";
+            done(std::move(failed));
+        }
+        return;
+    }
+
+    llama_memory_t memory = llama_get_memory(context_);
+    llama_memory_clear(memory, true);
+
+    std::vector<Slot> slots(max_parallel_);
+    llama_batch_ext* batch = llama_batch_ext_init(context_);
+    if (batch == nullptr) {
+        throw std::runtime_error("Failed to create llama.cpp batch.");
+    }
+    const std::int32_t batch_budget =
+        static_cast<std::int32_t>(llama_n_batch(context_));
+
+    auto releaseSlot = [&](std::size_t id) {
+        Slot& slot = slots[id];
+        llama_memory_seq_rm(memory, static_cast<llama_seq_id>(id), -1, -1);
+        if (slot.sampler != nullptr) {
+            llama_sampler_free(slot.sampler);
+        }
+        slot = Slot{};
+    };
+
+    auto finish = [&](std::size_t id, bool success, const std::string& error) {
+        Slot& slot = slots[id];
+        const auto now = Clock::now();
+        InferenceResponse response = std::move(slot.response);
+        response.success = success;
+        response.error_message = error;
+        response.inference_time_ms = millisecondsBetween(slot.started, now);
+        response.latency_ms = response.inference_time_ms;
+        if (success && response.inference_time_ms > 0.0) {
+            response.tokens_per_second =
+                response.generated_tokens / (response.inference_time_ms / 1000.0);
+        }
+        releaseSlot(id);
+        done(std::move(response));
+    };
+
+    // Validate, tokenize and place one request into a free slot.
+    auto admit = [&](std::size_t id, InferenceRequest request) {
+        Slot& slot = slots[id];
+        slot.request = std::move(request);
+        slot.response = InferenceResponse{};
+        slot.response.request_id = slot.request.request_id;
+        slot.started = Clock::now();
+        slot.active = true;
+        try {
+            if (slot.request.prompt.empty()) {
+                throw std::invalid_argument("The prompt cannot be empty.");
+            }
+            if (slot.request.max_new_tokens <= 0) {
+                throw std::invalid_argument("max_new_tokens must be positive.");
+            }
+            const std::string formatted = formatPrompt(slot.request.prompt);
+            const int count = -llama_tokenize(
+                vocabulary_, formatted.c_str(),
+                static_cast<std::int32_t>(formatted.size()),
+                nullptr, 0, true, true);
+            if (count <= 0) {
+                throw std::runtime_error("Failed to determine prompt token count.");
+            }
+            if (count + slot.request.max_new_tokens > static_cast<int>(context_size_)) {
+                throw std::runtime_error(
+                    "Prompt and generated output exceed the configured context size.");
+            }
+            slot.prompt.resize(static_cast<std::size_t>(count));
+            if (llama_tokenize(vocabulary_, formatted.c_str(),
+                               static_cast<std::int32_t>(formatted.size()),
+                               slot.prompt.data(), count, true, true) < 0) {
+                throw std::runtime_error("Prompt tokenization failed.");
+            }
+            slot.response.input_tokens = count;
+
+            llama_sampler_chain_params parameters = llama_sampler_chain_default_params();
+            parameters.no_perf = true;
+            slot.sampler = llama_sampler_chain_init(parameters);
+            if (slot.sampler == nullptr) {
+                throw std::runtime_error("Failed to create token sampler.");
+            }
+            // Greedy decoding, identical to the sequential path.
+            llama_sampler_chain_add(slot.sampler, llama_sampler_init_greedy());
+        } catch (const std::exception& exception) {
+            finish(id, false, exception.what());
+        }
+    };
+
+    // Apply one sampled token; returns true when the sequence keeps going.
+    auto accept = [&](std::size_t id, llama_token token) {
+        Slot& slot = slots[id];
+        if (llama_vocab_is_eog(vocabulary_, token)) {
+            finish(id, true, "");
+            return;
+        }
+        slot.response.generated_text += tokenToText(token);
+        ++slot.response.generated_tokens;
+        if (!slot.first_token_recorded) {
+            slot.response.time_to_first_token_ms =
+                millisecondsBetween(slot.started, Clock::now());
+            slot.first_token_recorded = true;
+        }
+        if (slot.response.generated_tokens >= slot.request.max_new_tokens) {
+            finish(id, true, "");
+            return;
+        }
+        slot.pending = token;
+        slot.has_pending = true;
+    };
+
+    auto anyActive = [&] {
+        return std::any_of(slots.begin(), slots.end(),
+                           [](const Slot& slot) { return slot.active; });
+    };
+
+    bool source_open = true;
+    try {
+        for (;;) {
+            // 1. Fill free slots. Block only when nothing is running.
+            for (std::size_t id = 0; id < slots.size() && source_open; ++id) {
+                if (slots[id].active) continue;
+                InferenceRequest request;
+                const bool idle = !anyActive();
+                if (!next(request, idle)) {
+                    if (idle) source_open = false;
+                    break;
+                }
+                admit(id, std::move(request));
+            }
+            if (!anyActive()) {
+                if (!source_open) break;
+                continue;
+            }
+
+            // 2. Build one step. Prompt prefill and token decode run in
+            // SEPARATE calls (prefill first). Mixing a long prompt chunk with
+            // single decode tokens pushes those tokens through a different
+            // matmul kernel, adding rounding variation that can flip greedy
+            // near-ties. Prefill-first also gives new requests the lowest
+            // time to first token. Decoding pauses for one call per admission.
+            // (Outputs can still differ from the sequential baseline at a
+            // near-tie because kernels vary with batch size; see the tests.)
+            const bool prefill = std::any_of(slots.begin(), slots.end(),
+                [](const Slot& slot) {
+                    return slot.active && slot.prompt_done < slot.prompt.size();
+                });
+            llama_batch_ext_clear(batch);
+            std::vector<std::pair<std::size_t, std::int32_t>> outputs;
+            std::int32_t budget = batch_budget;
+
+            auto addToken = [&](std::size_t id, llama_token token, bool output) {
+                Slot& slot = slots[id];
+                const std::int32_t index = llama_batch_ext_add_token(
+                    batch, static_cast<llama_seq_id>(id), token);
+                if (index < 0) {
+                    throw std::runtime_error("llama.cpp batch is full.");
+                }
+                const llama_pos position = slot.n_past++;
+                llama_batch_ext_set_pos(batch, index, &position);
+                if (output) {
+                    llama_batch_ext_set_output_logits(batch, index, true);
+                    outputs.emplace_back(id, index);
+                }
+                --budget;
+            };
+
+            for (std::size_t id = 0; id < slots.size() && !prefill; ++id) {
+                if (slots[id].active && slots[id].has_pending) {
+                    slots[id].has_pending = false;
+                    addToken(id, slots[id].pending, true);
+                }
+            }
+            for (std::size_t id = 0; id < slots.size() && budget > 0; ++id) {
+                Slot& slot = slots[id];
+                if (!slot.active || slot.prompt_done >= slot.prompt.size()) continue;
+                const std::size_t left = slot.prompt.size() - slot.prompt_done;
+                const std::size_t take =
+                    std::min(left, static_cast<std::size_t>(budget));
+                for (std::size_t k = 0; k < take; ++k) {
+                    const bool last = slot.prompt_done + 1 == slot.prompt.size();
+                    addToken(id, slot.prompt[slot.prompt_done], last);
+                    ++slot.prompt_done;
+                }
+            }
+
+            // 3. Evaluate every sequence together.
+            const std::int32_t status =
+                llama_process(context_, LLAMA_PROCESS_TYPE_DECODE, batch);
+            if (status != 0) {
+                const std::string error =
+                    "Batched evaluation failed (llama_process returned " +
+                    std::to_string(status) + ").";
+                for (std::size_t id = 0; id < slots.size(); ++id) {
+                    if (slots[id].active) finish(id, false, error);
+                }
+                continue;
+            }
+
+            // 4. Each sequence samples from its own logits row.
+            for (const auto& [id, index] : outputs) {
+                if (!slots[id].active) continue;
+                accept(id, llama_sampler_sample(slots[id].sampler, context_, index));
+            }
+        }
+    } catch (...) {
+        for (std::size_t id = 0; id < slots.size(); ++id) {
+            if (slots[id].active) finish(id, false, "Batched inference aborted.");
+        }
+        llama_batch_ext_free(batch);
+        throw;
+    }
+
+    llama_batch_ext_free(batch);
 }
 
 }  // namespace sutra
