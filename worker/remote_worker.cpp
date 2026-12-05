@@ -1,0 +1,364 @@
+#include "worker/worker.hpp"
+#include "common/worker_protocol.hpp"
+#include "common/worker_transport.hpp"
+#include "inference/mock_engine.hpp"
+
+#ifdef SUTRA_ENABLE_LLAMA
+#include "inference/llama_engine.hpp"
+#endif
+
+#include <atomic>
+#include <chrono>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+
+using namespace std::chrono_literals;
+using namespace sutra;
+
+int main(int argc, char* argv[]) {
+    try {
+        std::string host = "127.0.0.1";
+        std::string backend = "mock";
+        std::string model;
+
+        int port = 9090;
+        int worker_id = 1;
+        int capacity = 1;
+        int gpu_layers = 0;
+        int mock_delay_ms = 0;
+
+        for (int i = 1; i < argc; ++i) {
+            std::string arg = argv[i];
+
+            if (arg == "--help") {
+                std::cout
+                    << "Usage: sutra_remote_worker\n"
+                    << "  --host 127.0.0.1\n"
+                    << "  --port 9090\n"
+                    << "  --worker-id 1\n"
+                    << "  --capacity 1\n"
+                    << "  --backend mock|llama\n"
+                    << "  --model model.gguf\n"
+                    << "  --gpu-layers 99\n"
+                    << "  --mock-delay-ms 0\n";
+
+                return 0;
+            }
+
+            if (i + 1 >= argc)
+                throw std::runtime_error(
+                    "Missing value for " + arg
+                );
+
+            std::string value = argv[++i];
+
+            auto number = [&] {
+                std::size_t consumed = 0;
+                int n = std::stoi(value, &consumed);
+
+                if (consumed != value.size())
+                    throw std::runtime_error(
+                        "Invalid number"
+                    );
+
+                return n;
+            };
+
+            if (arg == "--host")
+                host = value;
+            else if (arg == "--port")
+                port = number();
+            else if (arg == "--worker-id")
+                worker_id = number();
+            else if (arg == "--capacity")
+                capacity = number();
+            else if (arg == "--backend")
+                backend = value;
+            else if (arg == "--model")
+                model = value;
+            else if (arg == "--gpu-layers")
+                gpu_layers = number();
+            else if (arg == "--mock-delay-ms")
+                mock_delay_ms = number();
+            else
+                throw std::runtime_error(
+                    "Unknown argument: " + arg
+                );
+        }
+
+        if (port < 1 || port > 65535 ||
+            worker_id < 0 ||
+            capacity < 1 || capacity > 1024 ||
+            gpu_layers < 0 ||
+            mock_delay_ms < 0) {
+            throw std::runtime_error(
+                "Invalid worker configuration"
+            );
+        }
+
+        std::unique_ptr<InferenceEngine> engine;
+
+        if (backend == "mock") {
+            engine =
+                std::make_unique<MockInferenceEngine>();
+
+        } else if (backend == "llama") {
+
+#ifdef SUTRA_ENABLE_LLAMA
+            if (model.empty())
+                throw std::runtime_error(
+                    "Model path is required"
+                );
+
+            engine = std::make_unique<LlamaEngine>(
+                gpu_layers, 4096
+            );
+
+            if (!engine->loadModel(model))
+                throw std::runtime_error(
+                    "Failed to load model"
+                );
+#else
+            throw std::runtime_error(
+                "Rebuild with SUTRA_ENABLE_LLAMA=ON"
+            );
+#endif
+
+        } else {
+            throw std::runtime_error(
+                "Unknown inference backend"
+            );
+        }
+
+        InferenceWorker worker(
+            worker_id, std::move(engine)
+        );
+
+        SocketRuntime sockets;
+
+        if (!sockets.ready)
+            throw std::runtime_error(
+                "Socket initialization failed"
+            );
+
+        Socket fd = socket(AF_INET, SOCK_STREAM, 0);
+
+        if (fd == invalid_socket)
+            throw std::runtime_error(
+                "Worker socket creation failed"
+            );
+
+        struct SocketGuard {
+            Socket fd;
+
+            ~SocketGuard() {
+                closeSocket(fd);
+            }
+        } guard{fd};
+
+        sockaddr_in address{};
+
+        address.sin_family = AF_INET;
+        address.sin_port =
+            htons(static_cast<std::uint16_t>(port));
+
+        if (inet_pton(
+                AF_INET,
+                host.c_str(),
+                &address.sin_addr
+            ) != 1) {
+            throw std::runtime_error(
+                "Host must be an IPv4 address"
+            );
+        }
+
+        if (connect(
+                fd,
+                reinterpret_cast<sockaddr*>(&address),
+                sizeof(address)
+            ) != 0) {
+
+            throw std::runtime_error(
+                "Failed to connect to coordinator"
+            );
+        }
+
+        setSocketTimeout(fd, SO_SNDTIMEO, 2);
+
+        std::atomic<bool> running{true};
+
+        std::mutex send_mutex;
+
+        auto stop = [&] {
+            running.store(false);
+            transport::shutdownSocket(fd);
+        };
+
+        auto sendMessage =
+            [&](const protocol::json& message) {
+
+                std::lock_guard<std::mutex>
+                    lock(send_mutex);
+
+                if (!running.load())
+                    return false;
+
+                return transport::sendFrame(fd, message);
+            };
+
+        // Register only after the engine is initialized.
+        if (!sendMessage(
+                protocol::makeReady(worker_id, capacity)
+            )) {
+            throw std::runtime_error(
+                "Worker registration send failed"
+            );
+        }
+
+        std::cout
+            << "Worker " << worker_id
+            << " connected to coordinator "
+            << host << ":" << port
+            << " backend=" << backend
+            << std::endl;
+
+        // This thread is independent of inference execution.
+        std::thread heartbeat([&] {
+            try {
+                while (running.load()) {
+
+                    std::this_thread::sleep_for(500ms);
+
+                    if (!running.load())
+                        break;
+
+                    if (!sendMessage(
+                            protocol::makeHeartbeat(
+                                worker_id
+                            )
+                        )) {
+
+                        stop();
+                        break;
+                    }
+                }
+
+            } catch (...) {
+                stop();
+            }
+        });
+
+        int exit_code = 0;
+
+        try {
+            protocol::json message;
+
+            while (running.load()) {
+
+                if (!transport::readFrame(fd, message))
+                    break;
+
+                if (message.at("type") != "dispatch")
+                    throw std::runtime_error(
+                        "Expected dispatch message"
+                    );
+
+                if (message.at("worker_id") != worker_id)
+                    throw std::runtime_error(
+                        "Dispatch worker ID mismatch"
+                    );
+
+                auto batch_id = transport::parseId(
+                    message.at("batch_id")
+                );
+
+                const auto& items =
+                    message.at("requests");
+
+                if (!items.is_array() ||
+                    items.empty() ||
+                    items.size() >
+                        static_cast<std::size_t>(capacity)) {
+                    throw std::runtime_error(
+                        "Invalid dispatch batch size"
+                    );
+                }
+
+                RequestBatch requests;
+
+                for (const auto& item : items) {
+
+                    transport::parseId(
+                        item.at("request_id")
+                    );
+
+                    requests.push_back(
+                        protocol::decodeRequest(item)
+                    );
+                }
+
+                std::cout
+                    << "Worker " << worker_id
+                    << " processing batch " << batch_id
+                    << " size=" << requests.size()
+                    << std::endl;
+
+                // Artificial delay for concurrency testing.
+                // Never use this for actual benchmarking.
+                if (backend == "mock" &&
+                    mock_delay_ms > 0) {
+
+                    std::this_thread::sleep_for(
+                        std::chrono::milliseconds(
+                            mock_delay_ms
+                        )
+                    );
+                }
+
+                auto responses =
+                    worker.processBatch(requests);
+
+                for (const auto& response : responses) {
+
+                    if (!sendMessage(
+                            protocol::makeResult(
+                                batch_id, response
+                            )
+                        )) {
+
+                        throw std::runtime_error(
+                            "Result send failed"
+                        );
+                    }
+                }
+
+                std::cout
+                    << "Worker " << worker_id
+                    << " completed batch " << batch_id
+                    << std::endl;
+            }
+
+        } catch (const std::exception& ex) {
+            std::cerr
+                << "Worker error: "
+                << ex.what() << std::endl;
+
+            exit_code = 1;
+        }
+
+        stop();
+
+        if (heartbeat.joinable())
+            heartbeat.join();
+
+        return exit_code;
+
+    } catch (const std::exception& ex) {
+        std::cerr << ex.what() << std::endl;
+        return 1;
+    }
+}

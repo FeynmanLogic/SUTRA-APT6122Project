@@ -5,6 +5,7 @@
 
 #include "socket_compat.hpp"
 #include "worker/worker.hpp"
+#include "router/worker_server.hpp"
 #include "inference/mock_engine.hpp"
 #ifdef SUTRA_ENABLE_LLAMA
 #include "inference/llama_engine.hpp"
@@ -339,6 +340,8 @@ void handleClient(Socket fd) {
 
 int main(int argc, char* argv[]) {
     int port = 8080;
+    int worker_port = 9090;
+    std::string worker_bind = "127.0.0.1";
     int gpu_layers = 0;
     std::string backend = "mock";
     std::string model;
@@ -346,7 +349,7 @@ int main(int argc, char* argv[]) {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--help") {
-                std::cout << "Usage: sutra_router [--port 8080] [--backend mock|llama] "
+                std::cout << "Usage: sutra_router [--port 8080] [--backend mock|llama|distributed] "
                              "[--model model.gguf] [--gpu-layers 0]\n";
                 return 0;
             }
@@ -360,20 +363,26 @@ int main(int argc, char* argv[]) {
             };
             if (arg == "--port") port = number();
             else if (arg == "--backend") backend = value;
+            else if (arg == "--worker-port") worker_port = number();
+            else if (arg == "--worker-bind") worker_bind = value;
             else if (arg == "--model") model = value;
             else if (arg == "--gpu-layers") gpu_layers = number();
             else throw std::invalid_argument("Unknown argument: " + arg);
         }
-        if (port < 1 || port > 65535 || gpu_layers < 0)
+        if (port < 1 || port > 65535 ||
+            worker_port < 1 || worker_port > 65535 ||
+            gpu_layers < 0)
             throw std::invalid_argument("Invalid port or GPU layer count");
-        if (backend != "mock" && backend != "llama")
-            throw std::invalid_argument("Backend must be mock or llama");
-        if (backend == "mock" && (!model.empty() || gpu_layers != 0))
+        if (backend != "mock" && backend != "llama" &&
+            backend != "distributed")
+            throw std::invalid_argument(
+                "Backend must be mock, llama or distributed");
+        if (backend != "llama" && (!model.empty() || gpu_layers != 0))
             throw std::invalid_argument("Model and GPU layers require --backend llama");
         std::unique_ptr<sutra::InferenceEngine> engine;
         if (backend == "mock") {
             engine = std::make_unique<sutra::MockInferenceEngine>();
-        } else {
+        } else if (backend == "llama") {
 #ifdef SUTRA_ENABLE_LLAMA
             if (model.empty()) throw std::invalid_argument("--backend llama requires --model");
             engine = std::make_unique<sutra::LlamaEngine>(gpu_layers, 4096);
@@ -382,7 +391,11 @@ int main(int argc, char* argv[]) {
             throw std::runtime_error("Rebuild with SUTRA_ENABLE_LLAMA=ON to use --backend llama");
 #endif
         }
-        sutra::InferenceWorker worker(0, std::move(engine));
+        std::unique_ptr<sutra::InferenceWorker> worker;
+        if (backend != "distributed") {
+            worker = std::make_unique<sutra::InferenceWorker>(
+                0, std::move(engine));
+        }
         SocketRuntime sockets;
         if (!sockets.ready) throw std::runtime_error("Socket initialization failed");
         Socket server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -401,8 +414,15 @@ int main(int argc, char* argv[]) {
         if (bind(server_fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
             throw std::runtime_error("bind failed (port may already be in use)");
         if (listen(server_fd, MAX_CLIENTS) != 0) throw std::runtime_error("listen failed");
-        if (!scheduler.registerWorker({0, 4, 4, 1}))
-            throw std::runtime_error("Worker registration failed");
+        std::unique_ptr<sutra::WorkerServer> worker_server;
+
+        if (backend == "distributed") {
+            worker_server = std::make_unique<sutra::WorkerServer>(
+                scheduler, worker_port, worker_bind);
+        } else {
+            if (!scheduler.registerWorker({0, 4, 4, 1}))
+                throw std::runtime_error("Worker registration failed");
+        }
         std::signal(SIGINT, requestStop);
         std::signal(SIGTERM, requestStop);
         struct ClientThread {
@@ -413,6 +433,8 @@ int main(int argc, char* argv[]) {
         std::thread completions, execution, heartbeat;
         auto joinAll = [&] {
             scheduler.shutdown();
+            if (worker_server)
+                worker_server->stop();
             if (execution.joinable()) execution.join();
             if (completions.joinable()) completions.join();
             if (heartbeat.joinable()) heartbeat.join();
@@ -420,8 +442,13 @@ int main(int argc, char* argv[]) {
         };
         try {
             completions = std::thread(completionLoop);
-            execution = std::thread(workerLoop, std::ref(worker));
-            heartbeat = std::thread(heartbeatLoop);
+            if (worker_server) {
+                worker_server->start();
+            } else {
+                execution = std::thread(
+                    workerLoop, std::ref(*worker));
+                heartbeat = std::thread(heartbeatLoop);
+            }
             log("SUTRA router listening on 127.0.0.1:" + std::to_string(port) + " backend=" + backend);
             while (!stop_requested) {
                 for (auto it = clients.begin(); it != clients.end();) {
