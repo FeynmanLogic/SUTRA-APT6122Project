@@ -32,10 +32,11 @@ using namespace std::chrono_literals;
 
 namespace {
 
-constexpr int MAX_CLIENTS = 32;
+int max_clients = 32;  // --max-clients
 constexpr std::uint32_t MAX_FRAME = 1024 * 1024;
 
-sutra::Scheduler scheduler;
+// Created in main() from command-line configuration, before any thread starts.
+std::unique_ptr<sutra::Scheduler> scheduler;
 std::atomic<std::uint64_t> next_id{1};
 std::atomic<int> active_clients{0};
 volatile std::sig_atomic_t stop_requested = 0;
@@ -115,8 +116,11 @@ bool sendFrame(Socket fd, const json& message) {
     std::uint32_t length =
         htonl(static_cast<std::uint32_t>(payload.size()));
 
-    return writeExact(fd, &length, sizeof(length)) &&
-           writeExact(fd, payload.data(), payload.size());
+    // One write per frame: header and body in the same TCP segment(s).
+    std::string frame(sizeof(length) + payload.size(), '\0');
+    std::memcpy(frame.data(), &length, sizeof(length));
+    std::memcpy(frame.data() + sizeof(length), payload.data(), payload.size());
+    return writeExact(fd, frame.data(), frame.size());
 }
 
 std::int64_t currentTimeMs() {
@@ -139,7 +143,7 @@ json errorMessage(const std::string& error) {
 // Return each completed result to the waiting client.
 void completionLoop() {
     while (true) {
-        auto completion = scheduler.waitForCompletion();
+        auto completion = scheduler->waitForCompletion();
 
         if (!completion)
             return;
@@ -166,10 +170,10 @@ void completionLoop() {
 
 // One dispatch loop owns this worker and its model context.
 void workerLoop(sutra::InferenceWorker& worker) {
-    while (auto batch = scheduler.waitForDispatch()) {
+    while (auto batch = scheduler->waitForDispatch()) {
         auto responses = worker.processBatch(batch->requests);
         for (auto& response : responses) {
-            if (!scheduler.complete(batch->batch_id, batch->worker_id, std::move(response)))
+            if (!scheduler->complete(batch->batch_id, batch->worker_id, std::move(response)))
                 log("Warning: late or rejected completion");
         }
     }
@@ -180,7 +184,7 @@ void heartbeatLoop() {
     while (true) {
         std::this_thread::sleep_for(500ms);
 
-        if (!scheduler.heartbeat(0))
+        if (!scheduler->heartbeat(0))
             return;
     }
 }
@@ -196,6 +200,7 @@ void handleClient(Socket fd) {
 
     setSocketTimeout(fd, SO_RCVTIMEO, 10);
     setSocketTimeout(fd, SO_SNDTIMEO, 10);
+    setNoDelay(fd);
 
     std::string payload;
 
@@ -290,7 +295,7 @@ void handleClient(Socket fd) {
             pending.emplace(request.request_id, promise);
         }
 
-        auto status = scheduler.submit(request);
+        auto status = scheduler->submit(request);
 
         if (status != sutra::SubmitStatus::Accepted) {
             {
@@ -336,6 +341,48 @@ void handleClient(Socket fd) {
     }
 }
 
+void printUsage() {
+    std::cout <<
+        "Usage: sutra_router [options]\n"
+        "\n"
+        "Service:\n"
+        "  --port N                 Client TCP port (default 8080)\n"
+        "  --max-clients N          Concurrent client connections, 1-4096 (default 32)\n"
+        "  --backend MODE           mock | llama | distributed (default mock)\n"
+        "  --worker-port N          Worker TCP port, distributed mode (default 9090)\n"
+        "  --worker-bind ADDR       Worker listener IPv4 address (default 127.0.0.1)\n"
+        "  --model PATH             GGUF model, llama mode only\n"
+        "  --gpu-layers N           Layers offloaded to the GPU, llama mode only (default 0)\n"
+        "  --parallel N             Sequences decoded together, llama mode only; 1 = sequential\n"
+        "                           baseline, N > 1 = static multi-sequence batching (default 1)\n"
+        "  --context-size N         Tokens per sequence, llama mode only (default 4096)\n"
+        "\n"
+        "Scheduler:\n"
+        "  --queue-policy P         fifo | priority (default fifo)\n"
+        "  --worker-policy P        round-robin | least-loaded (default round-robin)\n"
+        "  --max-batch-size N       Requests per dispatched batch, 1-256 (default 4)\n"
+        "  --batch-wait-ms N        Batch collection window, >= 0 (default 10)\n"
+        "  --aging-ms N             Priority aging threshold, >= 0 (default 1000)\n"
+        "  --request-timeout-ms N   Per-request deadline, > 0 (default 120000)\n"
+        "  --worker-timeout-ms N    Heartbeat deadline, > 0 (default 3000)\n"
+        "  --queue-capacity N       Maximum queued requests, > 0 (default 1024)\n"
+        "  --max-attempts N         Dispatch attempts per request; values > 1 retry\n"
+        "                           requests lost to a failed worker (default 2)\n"
+        "  --no-spread-batches      Fill one worker's batch even if other workers are idle\n";
+}
+
+sutra::QueuePolicy parseQueuePolicy(const std::string& value) {
+    if (value == "fifo") return sutra::QueuePolicy::Fifo;
+    if (value == "priority") return sutra::QueuePolicy::Priority;
+    throw std::invalid_argument("--queue-policy must be fifo or priority");
+}
+
+sutra::WorkerPolicy parseWorkerPolicy(const std::string& value) {
+    if (value == "round-robin") return sutra::WorkerPolicy::RoundRobin;
+    if (value == "least-loaded") return sutra::WorkerPolicy::LeastLoaded;
+    throw std::invalid_argument("--worker-policy must be round-robin or least-loaded");
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -343,49 +390,94 @@ int main(int argc, char* argv[]) {
     int worker_port = 9090;
     std::string worker_bind = "127.0.0.1";
     int gpu_layers = 0;
+    int parallel = 1;
+    int context_size = 4096;
     std::string backend = "mock";
     std::string model;
+    std::string queue_policy = "fifo";
+    std::string worker_policy = "round-robin";
+    sutra::SchedulerConfig config;
+    // The library default never retries; the service retries once, because
+    // inference has no external side effects and a lost worker is common on
+    // shared clusters. Use --max-attempts 1 to disable.
+    config.max_dispatch_attempts = 2;
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string arg = argv[i];
-            if (arg == "--help") {
-                std::cout << "Usage: sutra_router [--port 8080] [--backend mock|llama|distributed] "
-                             "[--model model.gguf] [--gpu-layers 0]\n";
+            if (arg == "--help" || arg == "-h") {
+                printUsage();
                 return 0;
+            }
+            if (arg == "--no-spread-batches") {
+                config.spread_batches = false;
+                continue;
             }
             if (i + 1 >= argc) throw std::invalid_argument("Missing value for " + arg);
             const std::string value = argv[++i];
-            auto number = [&] {
+            auto number = [&](long long low, long long high) {
                 std::size_t consumed = 0;
-                int n = std::stoi(value, &consumed);
-                if (consumed != value.size()) throw std::invalid_argument("Invalid number: " + value);
+                long long n = 0;
+                try { n = std::stoll(value, &consumed); }
+                catch (const std::exception&) { consumed = 0; }
+                if (consumed == 0 || consumed != value.size())
+                    throw std::invalid_argument("Invalid number for " + arg + ": " + value);
+                if (n < low || n > high)
+                    throw std::invalid_argument(arg + " must be between " + std::to_string(low) +
+                                                " and " + std::to_string(high));
                 return n;
             };
-            if (arg == "--port") port = number();
+            auto millis = [&](long long low) {
+                return std::chrono::milliseconds(number(low, 86400000LL));
+            };
+            if (arg == "--port") port = static_cast<int>(number(1, 65535));
+            else if (arg == "--max-clients") max_clients = static_cast<int>(number(1, 4096));
             else if (arg == "--backend") backend = value;
-            else if (arg == "--worker-port") worker_port = number();
+            else if (arg == "--worker-port") worker_port = static_cast<int>(number(1, 65535));
             else if (arg == "--worker-bind") worker_bind = value;
             else if (arg == "--model") model = value;
-            else if (arg == "--gpu-layers") gpu_layers = number();
+            else if (arg == "--gpu-layers") gpu_layers = static_cast<int>(number(0, 100000));
+            else if (arg == "--parallel") parallel = static_cast<int>(number(1, 256));
+            else if (arg == "--context-size") context_size = static_cast<int>(number(64, 131072));
+            else if (arg == "--queue-policy") { queue_policy = value; config.queue_policy = parseQueuePolicy(value); }
+            else if (arg == "--worker-policy") { worker_policy = value; config.worker_policy = parseWorkerPolicy(value); }
+            else if (arg == "--max-batch-size") config.max_batch_size = static_cast<std::size_t>(number(1, 256));
+            else if (arg == "--batch-wait-ms") config.max_batch_wait = millis(0);
+            else if (arg == "--aging-ms") config.aging_threshold = millis(0);
+            else if (arg == "--request-timeout-ms") config.request_timeout = millis(1);
+            else if (arg == "--worker-timeout-ms") config.worker_timeout = millis(1);
+            else if (arg == "--queue-capacity") config.queue_capacity = static_cast<std::size_t>(number(1, 1000000));
+            else if (arg == "--max-attempts") config.max_dispatch_attempts = static_cast<std::size_t>(number(1, 10));
             else throw std::invalid_argument("Unknown argument: " + arg);
         }
-        if (port < 1 || port > 65535 ||
-            worker_port < 1 || worker_port > 65535 ||
-            gpu_layers < 0)
-            throw std::invalid_argument("Invalid port or GPU layer count");
         if (backend != "mock" && backend != "llama" &&
             backend != "distributed")
             throw std::invalid_argument(
                 "Backend must be mock, llama or distributed");
-        if (backend != "llama" && (!model.empty() || gpu_layers != 0))
-            throw std::invalid_argument("Model and GPU layers require --backend llama");
+        if (backend != "llama" && (!model.empty() || gpu_layers != 0 || parallel != 1 ||
+                                   context_size != 4096))
+            throw std::invalid_argument(
+                "--model, --gpu-layers, --parallel and --context-size require --backend llama");
+        if (config.outstanding_capacity < config.queue_capacity)
+            config.outstanding_capacity = config.queue_capacity;
+        scheduler = std::make_unique<sutra::Scheduler>(config);
+        log("Scheduler config: queue_policy=" + queue_policy +
+            " worker_policy=" + worker_policy +
+            " max_batch_size=" + std::to_string(config.max_batch_size) +
+            " batch_wait_ms=" + std::to_string(config.max_batch_wait.count()) +
+            " aging_ms=" + std::to_string(config.aging_threshold.count()) +
+            " request_timeout_ms=" + std::to_string(config.request_timeout.count()) +
+            " worker_timeout_ms=" + std::to_string(config.worker_timeout.count()) +
+            " max_attempts=" + std::to_string(config.max_dispatch_attempts) +
+            " spread_batches=" + (config.spread_batches ? "on" : "off"));
         std::unique_ptr<sutra::InferenceEngine> engine;
         if (backend == "mock") {
             engine = std::make_unique<sutra::MockInferenceEngine>();
         } else if (backend == "llama") {
 #ifdef SUTRA_ENABLE_LLAMA
             if (model.empty()) throw std::invalid_argument("--backend llama requires --model");
-            engine = std::make_unique<sutra::LlamaEngine>(gpu_layers, 4096);
+            engine = std::make_unique<sutra::LlamaEngine>(
+                gpu_layers, static_cast<std::uint32_t>(context_size),
+                static_cast<std::uint32_t>(parallel));
             if (!engine->loadModel(model)) throw std::runtime_error("Failed to load model");
 #else
             throw std::runtime_error("Rebuild with SUTRA_ENABLE_LLAMA=ON to use --backend llama");
@@ -413,14 +505,14 @@ int main(int argc, char* argv[]) {
         address.sin_port = htons(static_cast<std::uint16_t>(port));
         if (bind(server_fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
             throw std::runtime_error("bind failed (port may already be in use)");
-        if (listen(server_fd, MAX_CLIENTS) != 0) throw std::runtime_error("listen failed");
+        if (listen(server_fd, max_clients) != 0) throw std::runtime_error("listen failed");
         std::unique_ptr<sutra::WorkerServer> worker_server;
 
         if (backend == "distributed") {
             worker_server = std::make_unique<sutra::WorkerServer>(
-                scheduler, worker_port, worker_bind);
+                *scheduler, worker_port, worker_bind);
         } else {
-            if (!scheduler.registerWorker({0, 4, 4, 1}))
+            if (!scheduler->registerWorker({0, config.max_batch_size, config.max_batch_size, 1}))
                 throw std::runtime_error("Worker registration failed");
         }
         std::signal(SIGINT, requestStop);
@@ -432,7 +524,7 @@ int main(int argc, char* argv[]) {
         std::vector<ClientThread> clients;
         std::thread completions, execution, heartbeat;
         auto joinAll = [&] {
-            scheduler.shutdown();
+            if (scheduler) scheduler->shutdown();
             if (worker_server)
                 worker_server->stop();
             if (execution.joinable()) execution.join();
@@ -473,7 +565,7 @@ int main(int argc, char* argv[]) {
                     if (socketInterrupted()) continue;
                     throw std::runtime_error("accept failed");
                 }
-                if (active_clients.load() >= MAX_CLIENTS) {
+                if (active_clients.load() >= max_clients) {
                     closeSocket(fd);
                     continue;
                 }

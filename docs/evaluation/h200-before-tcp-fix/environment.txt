@@ -1,0 +1,26 @@
+run_id=final
+date=2026-12-05T15:10:39-05:00
+host=atl1-1-03-014-9-0.pace.gatech.edu
+slurm_job=7575806
+CUDA_VISIBLE_DEVICES=0,1
+source bundle:
+  commit=deb48e7
+  branch=feature/scheduler-batching
+  uncommitted_changes=26
+  bundled=2026-12-05T13:54:00
+parts=tests cuda concurrency batching distribution policy rate fault repeats=1
+requests=200 warmup=8 concurrency=32 tokens=64
+batch_wait_ms=10 context_size=2048 gpu_layers=99
+model=/home/hice1/arahate3/scratch/SUTRA-APT6122Project/models/qwen2.5-0.5b-instruct-q4_k_m.gguf
+model_sha256=74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db
+cpu=INTEL(R) XEON(R) PLATINUM 8562Y+ cores_allocated=8
+compiler=g++ (Spack GCC) 12.3.0
+nvcc=Build cuda_12.6.r12.6/compiler.34714021_0
+cmake=cmake version 3.31.8
+python=Python 3.9.25
+gpus:
+  GPU 0: NVIDIA H200 (UUID: GPU-f66097be-4582-81af-1645-b9978dd04d6f)
+  GPU 1: NVIDIA H200 (UUID: GPU-52a38c66-87d5-4bf0-c00b-9d458b64cc8f)
+  index, name, memory.total [MiB], driver_version
+  0, NVIDIA H200, 143771 MiB, 615.71.09
+  1, NVIDIA H200, 143771 MiB, 615.71.09

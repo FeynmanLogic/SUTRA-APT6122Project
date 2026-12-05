@@ -83,15 +83,21 @@ inline InferenceResponse decodeResponse(const json& j) {
     return r;
 }
 
+// batch_capacity: dispatched batches the worker accepts at once. Sequential
+// and static workers take one; a continuous-batching worker takes up to
+// 'capacity' so new requests can join while others are still decoding.
 inline json makeReady(int worker_id,
-                      int capacity = 1) {
+                      int capacity = 1,
+                      int batch_capacity = 1,
+                      const std::string& batch_mode = "sequential") {
     return {
         {"version", 1},
         {"type", "ready"},
         {"worker_id", worker_id},
         {"request_capacity", capacity},
         {"max_batch_size", capacity},
-        {"batch_capacity", 1}
+        {"batch_capacity", batch_capacity},
+        {"batch_mode", batch_mode}
     };
 }
 

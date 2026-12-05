@@ -201,6 +201,7 @@ void WorkerServer::acceptLoop() {
 
         setSocketTimeout(fd, SO_RCVTIMEO, 5);
         setSocketTimeout(fd, SO_SNDTIMEO, 2);
+        setNoDelay(fd);
 
         std::shared_ptr<Session> session;
 
@@ -316,7 +317,10 @@ void WorkerServer::handleWorker(
             capacity("batch_capacity")
         };
 
-        if (registration.batch_capacity != 1 ||
+        // A continuous-batching worker may hold several batches at once,
+        // but never more batches than request slots.
+        if (registration.batch_capacity >
+                registration.request_capacity ||
             registration.max_batch_size >
                 registration.request_capacity) {
             throw std::runtime_error(
@@ -350,10 +354,19 @@ void WorkerServer::handleWorker(
             }
         }
 
+        const std::string batch_mode =
+            message.contains("batch_mode") &&
+                    message.at("batch_mode").is_string()
+                ? message.at("batch_mode").get<std::string>()
+                : std::string("sequential");
+
         std::cout
             << "Worker registered: " << id
             << " capacity="
             << registration.request_capacity
+            << " batch_capacity="
+            << registration.batch_capacity
+            << " batch_mode=" << batch_mode
             << std::endl;
 
         while (running_.load() &&

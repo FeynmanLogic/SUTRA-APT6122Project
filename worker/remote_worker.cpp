@@ -10,6 +10,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <map>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
@@ -80,6 +83,44 @@ std::string selectGpuDevice(int gpu_device) {
     return selected;
 }
 
+// Requests received from the coordinator, waiting for a free sequence slot.
+// Used only in continuous mode: the network thread pushes, the engine pulls.
+class RequestQueue {
+public:
+    void push(InferenceRequest request) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            items_.push_back(std::move(request));
+        }
+        changed_.notify_one();
+    }
+
+    void close() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            closed_ = true;
+        }
+        changed_.notify_all();
+    }
+
+    bool pop(InferenceRequest& out, bool block) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (block) {
+            changed_.wait(lock, [this] { return closed_ || !items_.empty(); });
+        }
+        if (items_.empty()) return false;
+        out = std::move(items_.front());
+        items_.pop_front();
+        return true;
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::deque<InferenceRequest> items_;
+    bool closed_{false};
+};
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -94,6 +135,8 @@ int main(int argc, char* argv[]) {
         int gpu_layers = 0;
         int gpu_device = -1;
         int mock_delay_ms = 0;
+        int context_size = 4096;
+        std::string batch_mode = "sequential";
 
         for (int i = 1; i < argc; ++i) {
             std::string arg = argv[i];
@@ -109,7 +152,15 @@ int main(int argc, char* argv[]) {
                     << "  --model model.gguf\n"
                     << "  --gpu-layers 99\n"
                     << "  --gpu-device 0\n"
-                    << "  --mock-delay-ms 0\n";
+                    << "  --batch-mode sequential|static|continuous\n"
+                    << "      sequential: run a batch's requests one at a time (baseline)\n"
+                    << "      static:     decode a dispatched batch's requests together\n"
+                    << "      continuous: requests join free slots between decode steps\n"
+                    << "  --context-size 4096  (tokens per sequence)\n"
+                    << "  --mock-delay-ms 0\n"
+                    << "--capacity is the number of requests the worker holds at once;\n"
+                    << "in static/continuous mode it is also the number of sequences\n"
+                    << "decoded together.\n";
 
                 return 0;
             }
@@ -151,6 +202,10 @@ int main(int argc, char* argv[]) {
                 gpu_device = number();
             else if (arg == "--mock-delay-ms")
                 mock_delay_ms = number();
+            else if (arg == "--batch-mode")
+                batch_mode = value;
+            else if (arg == "--context-size")
+                context_size = number();
             else
                 throw std::runtime_error(
                     "Unknown argument: " + arg
@@ -162,17 +217,36 @@ int main(int argc, char* argv[]) {
             capacity < 1 || capacity > 1024 ||
             gpu_layers < 0 ||
             gpu_device < -1 ||
-            mock_delay_ms < 0) {
+            mock_delay_ms < 0 ||
+            context_size < 64 || context_size > 131072) {
             throw std::runtime_error(
                 "Invalid worker configuration"
             );
         }
 
+        if (batch_mode != "sequential" &&
+            batch_mode != "static" &&
+            batch_mode != "continuous") {
+            throw std::runtime_error(
+                "--batch-mode must be sequential, static or continuous"
+            );
+        }
+
+        const bool batched = batch_mode != "sequential";
+        // Sequences decoded together. Sequential mode keeps the original
+        // one-request-at-a-time engine path as the measured baseline.
+        const std::uint32_t parallel =
+            batched ? static_cast<std::uint32_t>(capacity) : 1u;
+        const int batch_capacity =
+            batch_mode == "continuous" ? capacity : 1;
+
         std::unique_ptr<InferenceEngine> engine;
 
         if (backend == "mock") {
-            engine =
-                std::make_unique<MockInferenceEngine>();
+            // Sequential mode keeps the per-batch delay below; batched
+            // modes emulate 'capacity' overlapping sequence slots.
+            engine = std::make_unique<MockInferenceEngine>(
+                batched ? mock_delay_ms : 0, parallel);
 
         } else if (backend == "llama") {
 
@@ -191,7 +265,9 @@ int main(int argc, char* argv[]) {
                 << std::endl;
 
             engine = std::make_unique<LlamaEngine>(
-                gpu_layers, 4096
+                gpu_layers,
+                static_cast<std::uint32_t>(context_size),
+                parallel
             );
 
             if (!engine->loadModel(model))
@@ -270,6 +346,7 @@ int main(int argc, char* argv[]) {
         }
 
         setSocketTimeout(fd, SO_SNDTIMEO, 2);
+        setNoDelay(fd);
 
         std::atomic<bool> running{true};
 
@@ -294,7 +371,8 @@ int main(int argc, char* argv[]) {
 
         // Register only after the engine is initialized.
         if (!sendMessage(
-                protocol::makeReady(worker_id, capacity)
+                protocol::makeReady(
+                    worker_id, capacity, batch_capacity, batch_mode)
             )) {
             throw std::runtime_error(
                 "Worker registration send failed"
@@ -306,6 +384,8 @@ int main(int argc, char* argv[]) {
             << " connected to coordinator "
             << host << ":" << port
             << " backend=" << backend
+            << " batch_mode=" << batch_mode
+            << " parallel=" << parallel
             << std::endl;
 
         // This thread is independent of inference execution.
@@ -335,6 +415,48 @@ int main(int argc, char* argv[]) {
         });
 
         int exit_code = 0;
+
+        auto sendResult =
+            [&](std::uint64_t batch_id, const InferenceResponse& response) {
+                if (!sendMessage(protocol::makeResult(batch_id, response))) {
+                    throw std::runtime_error("Result send failed");
+                }
+            };
+
+        // Continuous mode: one engine thread decodes everything; this thread
+        // only receives dispatches and queues their requests.
+        RequestQueue queue;
+        std::mutex batch_of_mutex;
+        std::map<std::uint64_t, std::uint64_t> batch_of;  // request -> batch
+        std::thread engine_thread;
+
+        if (batch_mode == "continuous") {
+            engine_thread = std::thread([&] {
+                try {
+                    worker.processContinuous(
+                        [&](InferenceRequest& next, bool block) {
+                            return queue.pop(next, block);
+                        },
+                        [&](InferenceResponse response) {
+                            std::uint64_t batch_id = 0;
+                            {
+                                std::lock_guard<std::mutex> lock(batch_of_mutex);
+                                auto found = batch_of.find(response.request_id);
+                                if (found == batch_of.end()) return;
+                                batch_id = found->second;
+                                batch_of.erase(found);
+                            }
+                            // A failed send means the coordinator is gone;
+                            // stop instead of throwing through the engine.
+                            if (!sendMessage(protocol::makeResult(batch_id, response)))
+                                stop();
+                        });
+                } catch (const std::exception& ex) {
+                    std::cerr << "Worker engine error: " << ex.what() << std::endl;
+                    stop();
+                }
+            });
+        }
 
         try {
             protocol::json message;
@@ -389,33 +511,43 @@ int main(int argc, char* argv[]) {
                     << " size=" << requests.size()
                     << std::endl;
 
-                // Artificial delay for concurrency testing.
-                // Never use this for actual benchmarking.
-                if (backend == "mock" &&
-                    mock_delay_ms > 0) {
-
-                    std::this_thread::sleep_for(
-                        std::chrono::milliseconds(
-                            mock_delay_ms
-                        )
-                    );
+                if (batch_mode == "continuous") {
+                    {
+                        std::lock_guard<std::mutex> lock(batch_of_mutex);
+                        for (const auto& request : requests)
+                            batch_of[request.request_id] = batch_id;
+                    }
+                    for (auto& request : requests)
+                        queue.push(std::move(request));
+                    continue;
                 }
 
-                auto responses =
-                    worker.processBatch(requests);
+                if (batch_mode == "static") {
+                    // All requests decode together; each result is sent the
+                    // moment its sequence finishes.
+                    worker.processBatchStreaming(
+                        requests,
+                        [&](InferenceResponse response) {
+                            sendResult(batch_id, response);
+                        });
+                } else {
+                    // Artificial delay for concurrency testing.
+                    // Never use this for actual benchmarking.
+                    if (backend == "mock" &&
+                        mock_delay_ms > 0) {
 
-                for (const auto& response : responses) {
-
-                    if (!sendMessage(
-                            protocol::makeResult(
-                                batch_id, response
+                        std::this_thread::sleep_for(
+                            std::chrono::milliseconds(
+                                mock_delay_ms
                             )
-                        )) {
-
-                        throw std::runtime_error(
-                            "Result send failed"
                         );
                     }
+
+                    auto responses =
+                        worker.processBatch(requests);
+
+                    for (const auto& response : responses)
+                        sendResult(batch_id, response);
                 }
 
                 std::cout
@@ -431,6 +563,10 @@ int main(int argc, char* argv[]) {
 
             exit_code = 1;
         }
+
+        queue.close();
+        if (engine_thread.joinable())
+            engine_thread.join();
 
         stop();
 

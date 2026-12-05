@@ -27,6 +27,7 @@ inline void setSocketTimeout(Socket fd, int option, int seconds) {
 #include <arpa/inet.h>
 #include <cerrno>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -41,6 +42,15 @@ inline void setSocketTimeout(Socket fd, int option, int seconds) {
     setsockopt(fd, SOL_SOCKET, option, &timeout, sizeof(timeout));
 }
 #endif
+
+// Send small request/response frames immediately. Without this, Nagle's
+// algorithm holds a frame until the previous segment is acknowledged, and the
+// peer's delayed ACK adds ~40 ms (Linux) to every dispatch and every result.
+inline void setNoDelay(Socket fd) {
+    int enable = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY,
+               reinterpret_cast<const char*>(&enable), sizeof(enable));
+}
 
 inline int receiveBytes(Socket fd, char* buffer, std::size_t size) {
     return static_cast<int>(recv(fd, buffer, static_cast<int>(size), 0));

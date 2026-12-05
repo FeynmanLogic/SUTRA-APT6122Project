@@ -266,6 +266,39 @@ if(BUILD_TESTING)
         COMMAND sutra_worker_tests
     )
 
+    # Real-model batching tests: built with llama.cpp, run when a model exists.
+
+    if(SUTRA_ENABLE_LLAMA)
+
+        add_executable(sutra_llama_batching_tests
+            tests/test_llama_batching.cpp
+        )
+
+        target_link_libraries(sutra_llama_batching_tests
+            PRIVATE sutra_worker_core sutra_llama
+        )
+
+        set(SUTRA_TEST_MODEL
+            "${CMAKE_CURRENT_SOURCE_DIR}/models/qwen2.5-0.5b-instruct-q4_k_m.gguf"
+            CACHE FILEPATH "GGUF model used by the llama batching test")
+        set(SUTRA_TEST_GPU_LAYERS "0"
+            CACHE STRING "GPU layers used by the llama batching test")
+
+        if(EXISTS "${SUTRA_TEST_MODEL}")
+            add_test(
+                NAME llama_batching
+                COMMAND sutra_llama_batching_tests
+                "${SUTRA_TEST_MODEL}" "${SUTRA_TEST_GPU_LAYERS}"
+            )
+            set_tests_properties(llama_batching
+                PROPERTIES TIMEOUT 600
+            )
+        else()
+            message(STATUS "llama_batching test skipped: no model at ${SUTRA_TEST_MODEL}")
+        endif()
+
+    endif()
+
     # TCP and distributed worker integration tests
 
     if(SUTRA_BUILD_ROUTER)
@@ -293,6 +326,37 @@ if(BUILD_TESTING)
 
         set_tests_properties(distributed_workers
             PROPERTIES TIMEOUT 60
+        )
+
+        add_test(
+            NAME router_flags
+            COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_router_flags.py"
+            $<TARGET_FILE:sutra_router>
+            $<TARGET_FILE:sutra_remote_worker>
+        )
+
+        set_tests_properties(router_flags
+            PROPERTIES TIMEOUT 180
+        )
+
+        # Mock batch modes always; real llama workers too when available.
+        set(SUTRA_BATCH_MODE_MODEL "")
+        if(SUTRA_ENABLE_LLAMA AND EXISTS "${SUTRA_TEST_MODEL}")
+            set(SUTRA_BATCH_MODE_MODEL "${SUTRA_TEST_MODEL}")
+        endif()
+
+        add_test(
+            NAME batch_modes
+            COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_batch_modes.py"
+            $<TARGET_FILE:sutra_router>
+            $<TARGET_FILE:sutra_remote_worker>
+            ${SUTRA_BATCH_MODE_MODEL}
+        )
+
+        set_tests_properties(batch_modes
+            PROPERTIES TIMEOUT 600
         )
 
     endif()

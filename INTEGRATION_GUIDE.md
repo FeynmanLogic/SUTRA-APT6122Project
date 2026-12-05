@@ -14,7 +14,7 @@ Work is on `integration/scheduler-router-inference`. Existing local branches wer
 
 Merge conflicts in CMake, README, and `.gitignore` were resolved. CMake now preserves the dependency-free scheduler build, adds the worker core and tests, and exposes optional router and llama.cpp targets. The router uses `InferenceWorker` in both mock and llama modes. Worker failures with mismatched IDs are mapped back to the original request ID so clients receive a terminal error.
 
-The runtime supports a router/coordinator with independently registered remote worker processes. Distributed mock-worker concurrency and failover are covered by the automated integration test. Real workers can be restricted to separate Slurm-assigned GPUs through `--gpu-device`. Worker batches are still processed sequentially inside each `LlamaEngine`; true multi-sequence GPU batching remains future work. The existing `sutra_benchmark` calls one worker directly.
+The runtime supports a router/coordinator with independently registered remote worker processes. Distributed mock-worker concurrency and failover are covered by the automated integration test. Real workers can be restricted to separate Slurm-assigned GPUs through `--gpu-device`. Workers execute batches sequentially (baseline) or as multi-sequence GPU batches (`--batch-mode static|continuous`). The existing `sutra_benchmark` calls one worker directly; `scripts/load_test.py` measures the whole service. The PACE procedure for the multi-GPU run and the experiment sweep is in [PACE_RUNBOOK.md](PACE_RUNBOOK.md).
 
 Verified locally on Windows/MinGW in Release:
 

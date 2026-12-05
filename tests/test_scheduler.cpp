@@ -69,6 +69,11 @@ void configuration_and_input_validation() {
     threw = false;
     try { Scheduler invalid(config); } catch (const std::invalid_argument&) { threw = true; }
     CHECK(threw);
+    config = immediate();
+    config.max_dispatch_attempts = 0;
+    threw = false;
+    try { Scheduler invalid(config); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
     Scheduler scheduler(immediate());
     for (int invalid = 0; invalid < 7; ++invalid) {
         auto value = request(1);
@@ -216,6 +221,8 @@ void least_loaded_uses_outstanding_requests() {
     auto config = immediate();
     config.worker_policy = WorkerPolicy::LeastLoaded;
     config.max_batch_size = 2;
+    // This case checks worker choice only; batch spreading has its own tests.
+    config.spread_batches = false;
     Scheduler scheduler(config);
     CHECK(scheduler.registerWorker({0, 8, 2, 8}, at(0)));
     CHECK(scheduler.registerWorker({1, 8, 2, 8}, at(0)));
@@ -372,6 +379,143 @@ void disconnect_fails_only_assigned_work_without_retry() {
     CHECK(!scheduler.complete(first.batch_id, 0, response(first), at(2)));
 }
 
+void spread_batches_across_idle_workers() {
+    auto config = immediate();
+    Scheduler scheduler(config);
+    CHECK(scheduler.registerWorker({0, 4, 4, 1}, at(0)));
+    CHECK(scheduler.registerWorker({1, 4, 4, 1}, at(0)));
+    for (std::uint64_t id = 1; id <= 4; ++id) accept(scheduler, id);
+    const auto first = dispatch(scheduler);
+    const auto second = dispatch(scheduler);
+    CHECK(first.requests.size() == 2);
+    CHECK(second.requests.size() == 2);
+    CHECK(first.worker_id != second.worker_id);
+    // FIFO order is kept across the split.
+    CHECK(first.requests[0].request_id == 1 && first.requests[1].request_id == 2);
+    CHECK(second.requests[0].request_id == 3 && second.requests[1].request_id == 4);
+    CHECK(!scheduler.tryDispatch(at(0)));
+}
+
+void spread_uneven_share_rounds_up() {
+    Scheduler scheduler(immediate());
+    for (int id : {0, 1, 2}) CHECK(scheduler.registerWorker({id, 4, 4, 1}, at(0)));
+    for (std::uint64_t id = 1; id <= 7; ++id) accept(scheduler, id);
+    // 7 over 3 workers: 3, then 4 left over 2 workers: 2, then 2 over 1: 2.
+    CHECK(dispatch(scheduler).requests.size() == 3);
+    CHECK(dispatch(scheduler).requests.size() == 2);
+    CHECK(dispatch(scheduler).requests.size() == 2);
+    CHECK(scheduler.snapshot().queued == 0);
+}
+
+void spread_keeps_full_batch_for_single_free_worker() {
+    Scheduler scheduler(immediate());
+    CHECK(scheduler.registerWorker({0, 4, 4, 1}, at(0)));
+    CHECK(scheduler.registerWorker({1, 4, 4, 1}, at(0)));
+    accept(scheduler, 1);
+    const auto busy = dispatch(scheduler);  // one worker now owns a batch
+    for (std::uint64_t id = 2; id <= 5; ++id) accept(scheduler, id);
+    const auto full = dispatch(scheduler);
+    CHECK(full.worker_id != busy.worker_id);
+    CHECK(full.requests.size() == 4);
+}
+
+void spread_disabled_fills_first_worker() {
+    auto config = immediate();
+    config.spread_batches = false;
+    Scheduler scheduler(config);
+    CHECK(scheduler.registerWorker({0, 4, 4, 1}, at(0)));
+    CHECK(scheduler.registerWorker({1, 4, 4, 1}, at(0)));
+    for (std::uint64_t id = 1; id <= 4; ++id) accept(scheduler, id);
+    CHECK(dispatch(scheduler).requests.size() == 4);
+    CHECK(!scheduler.tryDispatch(at(0)));
+}
+
+void spread_does_not_skip_collection_timer() {
+    auto config = immediate();
+    config.max_batch_wait = 10ms;
+    Scheduler scheduler(config);
+    CHECK(scheduler.registerWorker({0, 4, 4, 1}, at(0)));
+    CHECK(scheduler.registerWorker({1, 4, 4, 1}, at(0)));
+    accept(scheduler, 1);
+    accept(scheduler, 2);
+    // Below one worker's batch limit and before the timer: still collecting.
+    CHECK(!scheduler.tryDispatch(at(5)));
+    const auto first = dispatch(scheduler, 10);
+    CHECK(first.requests.size() == 1);
+    CHECK(dispatch(scheduler, 10).requests.size() == 1);
+}
+
+void disconnect_retries_within_attempt_budget() {
+    auto config = immediate();
+    config.max_batch_size = 2;
+    config.max_dispatch_attempts = 2;
+    Scheduler scheduler(config);
+    CHECK(scheduler.registerWorker({0, 2, 2, 1}, at(0)));
+    accept(scheduler, 1, 2);
+    accept(scheduler, 2);
+    const auto first = dispatch(scheduler);
+    CHECK(first.requests.size() == 2);
+    accept(scheduler, 3, 0, 1);  // newer than the retried requests
+    CHECK(scheduler.removeWorker(0, "connection closed", at(2)));
+    CHECK(scheduler.takeCompletions().empty());  // no terminal failure
+    CHECK(scheduler.snapshot().queued == 3);
+    CHECK(scheduler.snapshot().retried == 2);
+    CHECK(scheduler.registerWorker({1, 2, 2, 1}, at(3)));
+    const auto second = dispatch(scheduler, 3);
+    // Original admission order and every request field survive the retry.
+    CHECK(second.requests.size() == 2);
+    CHECK(second.requests[0].request_id == 1 && second.requests[1].request_id == 2);
+    CHECK(second.requests[0].priority == 2);
+    CHECK(second.requests[0].prompt == request(1).prompt);
+    // The old worker's late reply cannot complete the retried request.
+    CHECK(!scheduler.complete(first.batch_id, 0, response(first, 0), at(3)));
+    CHECK(scheduler.complete(second.batch_id, 1, response(second, 0), at(4)));
+    // Second failure exhausts the budget for request 2: it fails, it does not loop.
+    CHECK(scheduler.removeWorker(1, "connection closed", at(5)));
+    const auto events = scheduler.takeCompletions();
+    CHECK(events.size() == 2);
+    CHECK(events[0].code == CompletionCode::Completed && events[0].response.request_id == 1);
+    CHECK(events[1].code == CompletionCode::WorkerDisconnected && events[1].response.request_id == 2);
+    CHECK(scheduler.snapshot().queued == 1);  // request 3 was never dispatched
+}
+
+void retry_respects_deadline_and_heartbeat_expiry() {
+    auto config = immediate();
+    config.max_batch_size = 1;
+    config.max_dispatch_attempts = 3;
+    config.worker_timeout = 100ms;
+    config.request_timeout = 1s;
+    Scheduler scheduler(config);
+    CHECK(scheduler.registerWorker({0, 1, 1, 1}, at(0)));
+    accept(scheduler, 1);
+    dispatch(scheduler);
+    // Missed heartbeats retire the worker; the request goes back to the queue.
+    scheduler.poll(at(150));
+    CHECK(scheduler.takeCompletions().empty());
+    CHECK(scheduler.snapshot().queued == 1);
+    CHECK(scheduler.registerWorker({1, 1, 1, 1}, at(200)));
+    dispatch(scheduler, 200);
+    // Past the request's own deadline: never retried, reported as a timeout.
+    scheduler.poll(at(1000));
+    const auto events = scheduler.takeCompletions();
+    CHECK(events.size() == 1);
+    CHECK(events[0].code == CompletionCode::RequestTimeout);
+    CHECK(scheduler.snapshot().queued == 0);
+}
+
+void shutdown_never_requeues() {
+    auto config = immediate();
+    config.max_dispatch_attempts = 3;
+    Scheduler scheduler(config);
+    CHECK(scheduler.registerWorker({0, 4, 4, 1}, at(0)));
+    accept(scheduler, 1);
+    dispatch(scheduler);
+    scheduler.shutdown(at(1));
+    const auto events = scheduler.takeCompletions();
+    CHECK(events.size() == 1 && events[0].code == CompletionCode::Shutdown);
+    CHECK(scheduler.snapshot().queued == 0);
+}
+
 void shutdown_is_idempotent_and_terminal() {
     auto config = immediate();
     config.max_batch_size = 1;
@@ -509,6 +653,14 @@ int main() {
         {"heartbeats, expiry and reconnect", heartbeats_and_expired_session_reconnect},
         {"in-flight timeout quarantines worker", in_flight_timeout_retires_session_not_gpu_capacity},
         {"disconnect without automatic retry", disconnect_fails_only_assigned_work_without_retry},
+        {"spread batches across idle workers", spread_batches_across_idle_workers},
+        {"spread uneven share rounds up", spread_uneven_share_rounds_up},
+        {"spread keeps full batch for one free worker", spread_keeps_full_batch_for_single_free_worker},
+        {"spread disabled fills first worker", spread_disabled_fills_first_worker},
+        {"spread keeps the collection timer", spread_does_not_skip_collection_timer},
+        {"disconnect retries within attempt budget", disconnect_retries_within_attempt_budget},
+        {"retry respects deadline and heartbeat expiry", retry_respects_deadline_and_heartbeat_expiry},
+        {"shutdown never requeues", shutdown_never_requeues},
         {"idempotent terminal shutdown", shutdown_is_idempotent_and_terminal},
         {"blocked consumers wake on shutdown", blocked_consumers_wake_on_shutdown},
         {"blocking dispatch collection timer", blocking_dispatch_observes_collection_timer},
