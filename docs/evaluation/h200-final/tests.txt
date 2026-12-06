@@ -1,0 +1,20 @@
+Internal ctest changing into directory: /home/hice1/arahate3/scratch/SUTRA-APT6122Project/build-sutra
+Test project /home/hice1/arahate3/scratch/SUTRA-APT6122Project/build-sutra
+    Start 1: scheduler
+1/7 Test #1: scheduler ........................   Passed    0.04 sec
+    Start 2: worker
+2/7 Test #2: worker ...........................   Passed    0.00 sec
+    Start 3: llama_batching
+3/7 Test #3: llama_batching ...................   Passed    6.30 sec
+    Start 4: router_integration
+4/7 Test #4: router_integration ...............   Passed    0.58 sec
+    Start 5: distributed_workers
+5/7 Test #5: distributed_workers ..............   Passed    8.77 sec
+    Start 6: router_flags
+6/7 Test #6: router_flags .....................   Passed   16.27 sec
+    Start 7: batch_modes
+7/7 Test #7: batch_modes ......................   Passed   14.29 sec
+
+100% tests passed, 0 tests failed out of 7
+
+Total Test time (real) =  46.26 sec

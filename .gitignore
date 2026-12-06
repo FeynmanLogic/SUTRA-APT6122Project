@@ -11,3 +11,8 @@ __pycache__/
 /router/tcp_server
 /router/tcp_server_backup.cpp
 /router/router_demo
+
+# Local planning/validation notes; not for team commits.
+/PACE_ICE_VALIDATION.md
+/PACE_VALIDATION_REVIEW.md
+/PROJECT_SCOPE_STATUS.md

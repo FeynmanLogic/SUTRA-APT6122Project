@@ -1,0 +1,48 @@
+run                                   succeeded  failed  req_per_s  tokens_per_s  latency_p50_ms  latency_p95_ms  ttft_p50_ms  per_worker           worker_busy_pct  gpu_util_mean_pct
+batch-continuous-c16-r1               200        0       23.46      1211.1        1439.0          1634.0          12.0         1:200                                 gpu0:42 gpu1:0   
+batch-continuous-c2-r1                200        0       13.89      718.0         2275.0          2384.0          6.0          1:200                                 gpu0:49 gpu1:0   
+batch-continuous-c4-r1                200        0       18.11      934.9         1732.0          1935.0          8.0          1:200                                 gpu0:53 gpu1:0   
+batch-continuous-c8-r1                200        0       22.44      1158.8        1411.0          1583.0          9.0          1:200                                 gpu0:48 gpu1:0   
+batch-sequential-c1-r1                200        0       8.0        415.0         4000.0          4048.0          5.0          1:200                61.1             gpu0:45 gpu1:0   
+batch-sequential-c4-r1                200        0       12.02      623.7         2656.0          2687.0          5.0          1:200                92.8             gpu0:59 gpu1:0   
+batch-static-c16-r1                   200        0       22.82      1178.0        1372.0          1855.0          30.0         1:200                                 gpu0:40 gpu1:0   
+batch-static-c2-r1                    200        0       13.31      687.0         2392.0          2444.0          7.0          1:200                                 gpu0:45 gpu1:0   
+batch-static-c4-r1                    200        0       14.87      765.7         2150.0          2419.0          12.0         1:200                                 gpu0:48 gpu1:0   
+batch-static-c8-r1                    200        0       18.59      957.8         1663.0          2020.0          18.0         1:200                                 gpu0:46 gpu1:0   
+conc-continuous-c8-n1                 200        0       7.45       386.2         144.0           186.0           5.0          1:200                                 gpu0:39 gpu1:0   
+conc-continuous-c8-n16                200        0       21.2       1094.6        789.0           927.0           9.0          1:200                                 gpu0:49 gpu1:0   
+conc-continuous-c8-n32                200        0       22.34      1153.3        1418.0          1598.0          9.0          1:200                                 gpu0:48 gpu1:0   
+conc-continuous-c8-n4                 200        0       17.39      897.2         242.0           338.0           9.0          1:200                                 gpu0:51 gpu1:0   
+conc-continuous-c8-n8                 200        0       23.0       1187.4        400.0           465.0           11.0         1:200                                 gpu0:48 gpu1:0   
+conc-sequential-c1-n1                 200        0       8.08       419.0         133.0           175.0           5.0          1:200                62.0             gpu0:44 gpu1:0   
+conc-sequential-c1-n16                200        0       8.01       415.3         2000.0          2029.0          5.0          1:200                60.8             gpu0:30 gpu1:0   
+conc-sequential-c1-n32                200        0       8.09       419.8         3960.0          4003.0          5.0          1:200                62.4             gpu0:44 gpu1:0   
+conc-sequential-c1-n4                 200        0       8.07       418.8         488.0           575.0           5.0          1:200                62.0             gpu0:43 gpu1:0   
+conc-sequential-c1-n8                 200        0       8.09       419.7         998.0           1003.0          5.0          1:200                62.4             gpu0:39 gpu1:0   
+cuda-cpu                              30         0       1.05       53.3          1165.0          1176.0          80.0         1:30                 99.1             gpu0:0 gpu1:0    
+cuda-gpu                              30         0       8.07       412.3         132.0           174.0           5.0          1:30                 60.6             gpu0:33 gpu1:0   
+dist-w1-continuous-c16-r1             200        0       23.39      1207.3        1440.0          1611.0          13.0         1:200                                 gpu0:41 gpu1:0   
+dist-w1-continuous-c8-r1              200        0       22.31      1152.5        1431.0          1585.0          9.0          1:200                                 gpu0:48 gpu1:0   
+dist-w1-sequential-c1-r1              200        0       8.09       419.7         3936.0          4003.0          5.0          1:200                62.9             gpu0:37 gpu1:0   
+dist-w1-static-c8-r1                  200        0       19.21      989.5         1655.0          1977.0          18.0         1:200                                 gpu0:46 gpu1:0   
+dist-w2-continuous-c16-r1             200        0       42.83      2211.0        832.0           879.0           17.0         1:97 2:103                            gpu0:35 gpu1:36  
+dist-w2-continuous-c8-leastloaded-r1  200        0       42.76      2207.0        774.0           892.0           9.0          1:94 2:106                            gpu0:38 gpu1:45  
+dist-w2-continuous-c8-r1              200        0       42.29      2183.3        777.0           906.0           9.0          1:104 2:96                            gpu0:42 gpu1:46  
+dist-w2-sequential-c1-r1              200        0       16.15      837.6         1968.0          2050.0          5.0          1:99 2:101           62.2             gpu0:52 gpu1:45  
+dist-w2-static-c8-r1                  200        0       35.64      1839.9        878.0           1164.0          22.0         1:96 2:104                            gpu0:36 gpu1:43  
+dist-w4-pergpu2-sequential-c1-r1      200        0       24.61      1276.8        1280.0          1395.0          6.0          1:51 2:49 3:50 4:50  72.7             gpu0:62 gpu1:71  
+fault-kill-worker2-attempts1          192        8       28.26      1450.5        872.0           1659.0          9.0          1:144 2:48                            gpu0:38 gpu1:17  
+fault-kill-worker2-attempts2          200        0       25.82      1333.1        1181.0          1731.0          10.0         1:155 2:45                            gpu0:43 gpu1:15  
+policy-fifo                           120        0       5.21       557.2         6066.0          6673.0          5.0          1:120                80.1             gpu0:54 gpu1:0   
+policy-priority                       120        0       5.21       557.4         6105.0          6878.0          5.0          1:120                80.1             gpu0:52 gpu1:0   
+rate-w2-continuous-c8-r16             320        0       16.5       853.8         142.0           233.0           5.0          1:160 2:160                           gpu0:33 gpu1:39  
+rate-w2-continuous-c8-r2              40         0       2.1        108.8         105.0           146.0           5.0          1:20 2:20                             gpu0:7 gpu1:6    
+rate-w2-continuous-c8-r32             640        0       32.4       1673.1        288.0           543.0           5.0          1:318 2:322                           gpu0:52 gpu1:52  
+rate-w2-continuous-c8-r4              80         0       3.91       202.7         105.0           150.0           5.0          1:40 2:40                             gpu0:13 gpu1:14  
+rate-w2-continuous-c8-r64             1280       0       42.36      2186.9        4481.0          4954.0          9.0          1:632 2:648                           gpu0:45 gpu1:47  
+rate-w2-continuous-c8-r8              160        0       8.01       414.8         117.0           187.0           5.0          1:80 2:80                             gpu0:19 gpu1:23  
+wait-static-c4-w0-r1                  200        0       18.35      947.0         1708.0          1783.0          12.0         1:200                                 gpu0:41 gpu1:0   
+wait-static-c4-w10-r1                 200        0       14.91      767.8         2120.0          2367.0          13.0         1:200                                 gpu0:49 gpu1:0   
+wait-static-c4-w5-r1                  200        0       15.05      775.0         2075.0          2311.0          13.0         1:200                                 gpu0:46 gpu1:0   
+
+All columns: summary.csv

@@ -3,7 +3,7 @@
 
 Sutra is a multithreaded and distributed C++ framework for efficient LLM inference. It integrates [llama.cpp](https://github.com/ggml-org/llama.cpp) for CUDA-accelerated model execution and provides interfaces for request routing, scheduling, batching, worker execution, benchmarking, and GPU monitoring.
 
-Integration status (5 December 2026): the TCP interface, scheduler, distributed worker protocol, llama.cpp inference backend, benchmarking, and GPU monitoring are integrated. Multiple independent worker processes can register with the coordinator and execute requests concurrently. Each real worker can now be pinned to one GPU from the devices assigned by Slurm. True multi-sequence inference inside one llama.cpp batch remains separate work.
+Integration status (5 December 2026): the TCP interface, scheduler, distributed worker protocol, llama.cpp inference backend, benchmarking, and GPU monitoring are integrated. Multiple independent worker processes can register with the coordinator and execute requests concurrently. Each real worker can now be pinned to one GPU from the devices assigned by Slurm. Workers decode several requests together on the GPU (multi-sequence static or continuous batching, `--batch-mode`), the scheduler spreads batches across idle workers and retries requests lost to a failed worker, and every scheduler setting is a router flag. See [PACE_RUNBOOK.md](PACE_RUNBOOK.md) to run the multi-GPU service and the measurement sweep on PACE ICE. Measured results on 2× NVIDIA H200 and a reviewer walkthrough are in [TA_GUIDE.md](TA_GUIDE.md).
 
 ## Quick local checks
 
@@ -143,7 +143,12 @@ public:
 
 `LlamaEngine` implements this interface using llama.cpp. It loads the model once, applies the model's chat template, tokenizes the prompt, generates output tokens, and records performance metrics.
 
-The current default batch implementation processes aggregated requests sequentially. This is request batching at the worker interface, not simultaneous multi-sequence GPU inference.
+`LlamaEngine(gpu_layers, context_size, max_parallel)` supports two execution paths:
+
+- `max_parallel = 1` (default): requests in a batch run one after another. This is the sequential baseline.
+- `max_parallel = N > 1`: up to N requests decode together. Each request owns a llama.cpp sequence ID with its own KV-cache cells (`context_size` tokens each), sampler and output; every decode step evaluates one token of every active sequence in a single `llama_process` call. Prompt prefill runs in its own call before decoding resumes. A finished sequence frees its slot immediately, so a waiting request can join (continuous batching through `generateContinuous`).
+
+Greedy outputs normally match the sequential baseline; llama.cpp kernels vary with batch size, so a near-tie can occasionally flip a word. `tests/test_llama_batching.cpp` checks isolation and reports the match rate.
 
 ## Integration Responsibilities
 
@@ -518,7 +523,7 @@ Therefore:
 - Higher concurrency values measure queueing and contention around one worker.
 - Higher concurrency does not represent parallel GPU execution.
 - Parallel execution requires multiple workers or independent llama.cpp contexts.
-- Sequential `generatefullBatch()` is not true multi-sequence llama.cpp batching.
+- `sutra_benchmark` uses the sequential engine path; use `scripts/load_test.py` against the router for batched, service-level measurements.
 
 This distinction must be preserved when reporting performance results.
 
@@ -555,14 +560,17 @@ Distributed integration completed:
 - Worker disconnection handling with surviving workers remaining available
 - Explicit per-worker GPU selection through `--gpu-device`
 - Multi-GPU worker launch helper for PACE allocations
+- Multi-sequence GPU batching in `LlamaEngine`: static and continuous (`--batch-mode`)
+- Per-request result streaming from workers
+- Scheduler batch spreading across idle workers and retry of requests lost to a failed worker
+- Router flags for every scheduler setting (`sutra_router --help`)
+- Service-level load generator (`scripts/load_test.py`) and PACE sweep (`scripts/pace_experiment.sh`)
 
-Remaining validation and extensions:
+Remaining validation:
 
-- Run and record the real two-GPU PACE experiment
-- True multi-sequence and continuous GPU batching
-- Service-level benchmark experiments including TCP and scheduler delays
+- Run and record the two-GPU PACE experiment sweep (see [PACE_RUNBOOK.md](PACE_RUNBOOK.md))
 
-In `distributed` mode, the router acts as the coordinator and does not load a model. Remote workers load their own model copies and register over the worker TCP interface. In `mock` or `llama` mode, the router retains the single embedded-worker path for local testing. The default worker currently executes the requests inside a received batch sequentially. That behavior must not be described as true llama.cpp multi-sequence batching.
+In `distributed` mode, the router acts as the coordinator and does not load a model. Remote workers load their own model copies and register over the worker TCP interface. In `mock` or `llama` mode, the router retains the single embedded-worker path for local testing. Remote workers choose how a batch executes with `--batch-mode`: `sequential` (one request at a time, the baseline), `static` (a dispatched batch decodes together) or `continuous` (requests join free sequence slots between decode steps). Only `static` and `continuous` are multi-sequence GPU batching.
 
 ## Repository Policy
 
